@@ -1,0 +1,517 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import AdmZip from 'adm-zip';
+import type {
+  AozoraAuthorSummary,
+  AozoraBrowseAuthorsQuery,
+  AozoraBrowseWorksQuery,
+  AozoraBrowseWorksResult,
+  AozoraCatalogItem,
+  AozoraCatalogStatus,
+  AozoraSearchQuery,
+  AozoraSearchResult,
+  AozoraWorksByAuthorQuery,
+} from '../../src/shared/types';
+
+export const AOZORA_CATALOG_ZIP_URL =
+  'https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip';
+
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7日間キャッシュ
+
+interface CatalogCacheFile {
+  updatedAt: string;
+  items: AozoraCatalogItem[];
+}
+
+let memoryCatalog: AozoraCatalogItem[] | null = null;
+let memoryUpdatedAt: string | undefined;
+
+/**
+ * RFC 4180 準拠の軽量CSV行パーサー（ダブルクォート・改行・エスケープ対応）
+ */
+export function parseCsvRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  // BOM除去
+  const text = csvText.charCodeAt(0) === 0xfeff ? csvText.slice(1) : csvText;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+/**
+ * 青空文庫公式CSV（list_person_all_extended_utf8.csv）を AozoraCatalogItem[] に変換する
+ */
+export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
+  const rows = parseCsvRows(csvText);
+  if (rows.length < 2) return [];
+
+  const header = rows[0].map((h) => h.trim());
+  const col = (name: string) => header.indexOf(name);
+
+  const idxWorkId = col('作品ID');
+  const idxTitle = col('作品名');
+  const idxTitleReading = col('作品名読み');
+  const idxSubtitle = col('副題');
+  const idxOrthography = col('文字遣い種別');
+  const idxCopyright = col('作品著作権フラグ');
+  const idxLastName = col('姓');
+  const idxFirstName = col('名');
+  const idxLastNameReading = col('姓読み');
+  const idxFirstNameReading = col('名読み');
+  const idxCardUrl = col('図書カードURL');
+  const idxTextUrl = col('テキストファイルURL');
+  const idxXhtmlUrl = col('XHTML/HTMLファイルURL');
+
+  const get = (r: string[], idx: number) => (idx >= 0 && idx < r.length ? r[idx].trim() : '');
+
+  const workMap = new Map<string, AozoraCatalogItem>();
+
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.length < 5) continue;
+
+    const workId = get(r, idxWorkId);
+    const title = get(r, idxTitle);
+    if (!workId || !title) continue;
+
+    const lastName = get(r, idxLastName);
+    const firstName = get(r, idxFirstName);
+    const author = [lastName, firstName].filter(Boolean).join(' ') || '著者不明';
+
+    const lastReading = get(r, idxLastNameReading);
+    const firstReading = get(r, idxFirstNameReading);
+    const authorReading = [lastReading, firstReading].filter(Boolean).join('');
+
+    const existing = workMap.get(workId);
+    if (existing) {
+      // 同一作品IDに複数人物（翻訳者など）がいる場合は重複しないよう追記
+      if (author !== '著者不明' && !existing.author.includes(author)) {
+        existing.author = `${existing.author} / ${author}`;
+      }
+      if (authorReading && !existing.authorReading.includes(authorReading)) {
+        existing.authorReading = `${existing.authorReading} ${authorReading}`.trim();
+      }
+      continue;
+    }
+
+    const xhtmlUrl = get(r, idxXhtmlUrl) || undefined;
+    const textZipUrl = get(r, idxTextUrl) || undefined;
+    const cardUrl = get(r, idxCardUrl);
+    if (!xhtmlUrl && !textZipUrl && !cardUrl) continue;
+
+    const copyrightRaw = get(r, idxCopyright);
+    const copyrighted = copyrightRaw === 'あり';
+
+    workMap.set(workId, {
+      workId,
+      title,
+      titleReading: get(r, idxTitleReading),
+      subtitle: get(r, idxSubtitle) || undefined,
+      author,
+      authorReading,
+      orthography: get(r, idxOrthography) || '不明',
+      copyrighted,
+      cardUrl,
+      xhtmlUrl,
+      textZipUrl,
+    });
+  }
+
+  return Array.from(workMap.values());
+}
+
+/**
+ * カタカナをひらがな・全角英数を半角小文字に正規化して検索しやすくする
+ */
+function normalizeForSearch(input: string): string {
+  return input
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\u30A1-\u30F6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function searchCatalogItems(
+  items: AozoraCatalogItem[],
+  query: AozoraSearchQuery,
+): AozoraSearchResult {
+  const onlyPublicDomain = query.onlyPublicDomain ?? true;
+  const onlyModernKana = query.onlyModernKana ?? false;
+  const limit = Math.min(Math.max(query.limit ?? 40, 1), 100);
+
+  const tokens = normalizeForSearch(query.keyword)
+    .split(' ')
+    .filter((t) => t.length > 0);
+
+  const matched: Array<{ item: AozoraCatalogItem; score: number }> = [];
+
+  for (const item of items) {
+    if (onlyPublicDomain && item.copyrighted) continue;
+    if (onlyModernKana && !item.orthography.includes('新字新仮名')) continue;
+
+    if (tokens.length === 0) {
+      matched.push({ item, score: 0 });
+      continue;
+    }
+
+    const titleNorm = normalizeForSearch(item.title);
+    const titleReadNorm = normalizeForSearch(item.titleReading);
+    const authorNorm = normalizeForSearch(item.author);
+    const authorReadNorm = normalizeForSearch(item.authorReading);
+    const combined = `${titleNorm} ${titleReadNorm} ${authorNorm} ${authorReadNorm}`;
+
+    let allMatch = true;
+    let score = 0;
+
+    for (const token of tokens) {
+      if (!combined.includes(token)) {
+        allMatch = false;
+        break;
+      }
+      // タイトル完全一致・前方一致を上位に表示
+      if (titleNorm === token) score += 100;
+      else if (titleNorm.startsWith(token) || titleReadNorm.startsWith(token)) score += 50;
+      else if (titleNorm.includes(token)) score += 30;
+      else if (authorNorm.includes(token) || authorReadNorm.includes(token)) score += 20;
+      else score += 10;
+    }
+
+    if (allMatch) {
+      // 新字新仮名を少しだけ優先
+      if (item.orthography.includes('新字新仮名')) score += 5;
+      matched.push({ item, score });
+    }
+  }
+
+  if (tokens.length > 0) {
+    matched.sort((a, b) => b.score - a.score);
+  }
+
+  return {
+    items: matched.slice(0, limit).map((m) => m.item),
+    totalMatched: matched.length,
+    catalogTotal: items.length,
+  };
+}
+
+// ============================================================
+// キャッシュ管理 & 公式カタログダウンロード
+// ============================================================
+
+function getCacheFilePath(cacheDir: string): string {
+  return path.join(cacheDir, 'aozora-catalog-v1.json');
+}
+
+async function tryLoadCacheFromDisk(cacheDir: string): Promise<boolean> {
+  if (memoryCatalog) return true;
+  try {
+    const raw = await fs.readFile(getCacheFilePath(cacheDir), 'utf-8');
+    const parsed = JSON.parse(raw) as CatalogCacheFile;
+    if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+      memoryCatalog = parsed.items;
+      memoryUpdatedAt = parsed.updatedAt;
+      return true;
+    }
+  } catch {
+    // キャッシュ未作成
+  }
+  return false;
+}
+
+export async function getCatalogStatus(cacheDir: string): Promise<AozoraCatalogStatus> {
+  await tryLoadCacheFromDisk(cacheDir);
+  return {
+    loaded: memoryCatalog !== null && memoryCatalog.length > 0,
+    totalWorks: memoryCatalog?.length ?? 0,
+    updatedAt: memoryUpdatedAt,
+  };
+}
+
+export async function syncAozoraCatalog(
+  cacheDir: string,
+  forceRefresh = false,
+): Promise<AozoraCatalogStatus> {
+  if (!forceRefresh) {
+    const loaded = await tryLoadCacheFromDisk(cacheDir);
+    if (loaded && memoryUpdatedAt) {
+      const age = Date.now() - new Date(memoryUpdatedAt).getTime();
+      if (age < CACHE_TTL_MS) {
+        return {
+          loaded: true,
+          totalWorks: memoryCatalog?.length ?? 0,
+          updatedAt: memoryUpdatedAt,
+        };
+      }
+    }
+  }
+
+  const res = await fetch(AOZORA_CATALOG_ZIP_URL, {
+    headers: {
+      'User-Agent': 'AozoraVoice/0.1 (+https://github.com/aozora-voice)',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`青空文庫カタログの取得に失敗しました (HTTP ${res.status})`);
+  }
+
+  const zipBuf = Buffer.from(await res.arrayBuffer());
+  const zip = new AdmZip(zipBuf);
+  const csvEntry = zip
+    .getEntries()
+    .find((entry) => !entry.isDirectory && entry.entryName.toLowerCase().endsWith('.csv'));
+
+  if (!csvEntry) {
+    throw new Error('カタログZIP内にCSVファイルが見つかりませんでした。');
+  }
+
+  const csvText = csvEntry.getData().toString('utf-8');
+  const items = parseAozoraCatalogCsv(csvText);
+  if (items.length === 0) {
+    throw new Error('青空文庫カタログのパース結果が空でした。');
+  }
+
+  const updatedAt = new Date().toISOString();
+  memoryCatalog = items;
+  memoryUpdatedAt = updatedAt;
+
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(
+    getCacheFilePath(cacheDir),
+    JSON.stringify({ updatedAt, items } satisfies CatalogCacheFile),
+    'utf-8',
+  );
+
+  return {
+    loaded: true,
+    totalWorks: items.length,
+    updatedAt,
+  };
+}
+
+export async function searchAozoraCatalog(
+  cacheDir: string,
+  query: AozoraSearchQuery,
+): Promise<AozoraSearchResult> {
+  const hasCache = await tryLoadCacheFromDisk(cacheDir);
+  if (!hasCache) {
+    await syncAozoraCatalog(cacheDir, false);
+  }
+  return searchCatalogItems(memoryCatalog ?? [], query);
+}
+
+// ============================================================
+// 50音インデックス（作家別 / 作品別）ブラウズ機能
+// ============================================================
+
+const DAKUTEN_MAP: Record<string, string> = {
+  ぁ: 'あ', ぃ: 'い', ぅ: 'う', ぇ: 'え', ぉ: 'お', ゔ: 'う',
+  が: 'か', ぎ: 'き', ぐ: 'く', げ: 'け', ご: 'こ',
+  ざ: 'さ', じ: 'し', ず: 'す', ぜ: 'せ', ぞ: 'そ',
+  だ: 'た', ぢ: 'ち', づ: 'つ', っ: 'つ', で: 'て', ど: 'と',
+  ば: 'は', び: 'ひ', ぶ: 'ふ', べ: 'へ', ぼ: 'ほ',
+  ぱ: 'は', ぴ: 'ひ', ぷ: 'ふ', ぺ: 'へ', ぽ: 'ほ',
+  ゃ: 'や', ゅ: 'ゆ', ょ: 'よ',
+  ゎ: 'わ', ゐ: 'い', ゑ: 'え',
+};
+
+const VALID_KANA_INITIALS = new Set([
+  'あ', 'い', 'う', 'え', 'お',
+  'か', 'き', 'く', 'け', 'こ',
+  'さ', 'し', 'す', 'せ', 'そ',
+  'た', 'ち', 'つ', 'て', 'と',
+  'な', 'に', 'ぬ', 'ね', 'の',
+  'は', 'ひ', 'ふ', 'へ', 'ほ',
+  'ま', 'み', 'む', 'め', 'も',
+  'や', 'ゆ', 'よ',
+  'ら', 'り', 'る', 'れ', 'ろ',
+  'わ', 'を', 'ん',
+]);
+
+/**
+ * 読み仮名の先頭文字を清音ひらがな1文字（あ〜ん）または「その他」に正規化する
+ */
+export function getKanaInitial(reading: string): string {
+  const norm = normalizeForSearch(reading).replace(/^[\s「『（(【［・―ー]+/, '');
+  if (!norm) return 'その他';
+  const first = norm[0];
+  const mapped = DAKUTEN_MAP[first] ?? first;
+  return VALID_KANA_INITIALS.has(mapped) ? mapped : 'その他';
+}
+
+export function browseAuthorsItems(
+  items: AozoraCatalogItem[],
+  query: AozoraBrowseAuthorsQuery,
+): AozoraAuthorSummary[] {
+  const onlyPublicDomain = query.onlyPublicDomain ?? true;
+  const onlyModernKana = query.onlyModernKana ?? false;
+  const keywordNorm = query.keyword ? normalizeForSearch(query.keyword) : '';
+
+  const authorMap = new Map<string, AozoraAuthorSummary>();
+
+  for (const item of items) {
+    if (onlyPublicDomain && item.copyrighted) continue;
+    if (onlyModernKana && !item.orthography.includes('新字新仮名')) continue;
+
+    // 複数著者表記の場合は筆頭著者をキーにする
+    const primaryAuthor = item.author.split(' / ')[0].trim();
+    const primaryReading = item.authorReading.split(' ')[0].trim();
+    if (!primaryAuthor) continue;
+
+    const initial = getKanaInitial(primaryReading || primaryAuthor);
+    if (query.initial && query.initial !== 'すべて' && initial !== query.initial) {
+      continue;
+    }
+
+    if (keywordNorm) {
+      const target = normalizeForSearch(`${primaryAuthor} ${primaryReading}`);
+      if (!target.includes(keywordNorm)) continue;
+    }
+
+    const existing = authorMap.get(primaryAuthor);
+    if (existing) {
+      existing.workCount += 1;
+    } else {
+      authorMap.set(primaryAuthor, {
+        author: primaryAuthor,
+        authorReading: primaryReading,
+        workCount: 1,
+      });
+    }
+  }
+
+  return Array.from(authorMap.values()).sort((a, b) =>
+    (a.authorReading || a.author).localeCompare(b.authorReading || b.author, 'ja'),
+  );
+}
+
+export function getWorksByAuthorItems(
+  items: AozoraCatalogItem[],
+  query: AozoraWorksByAuthorQuery,
+): AozoraCatalogItem[] {
+  const onlyPublicDomain = query.onlyPublicDomain ?? true;
+  const onlyModernKana = query.onlyModernKana ?? false;
+
+  return items
+    .filter((item) => {
+      if (onlyPublicDomain && item.copyrighted) return false;
+      if (onlyModernKana && !item.orthography.includes('新字新仮名')) return false;
+      const primaryAuthor = item.author.split(' / ')[0].trim();
+      return primaryAuthor === query.author || item.author === query.author;
+    })
+    .sort((a, b) => (a.titleReading || a.title).localeCompare(b.titleReading || b.title, 'ja'));
+}
+
+export function browseWorksItems(
+  items: AozoraCatalogItem[],
+  query: AozoraBrowseWorksQuery,
+): AozoraBrowseWorksResult {
+  const onlyPublicDomain = query.onlyPublicDomain ?? true;
+  const onlyModernKana = query.onlyModernKana ?? false;
+  const keywordNorm = query.keyword ? normalizeForSearch(query.keyword) : '';
+  const offset = Math.max(0, query.offset ?? 0);
+  const limit = Math.min(Math.max(query.limit ?? 80, 1), 200);
+
+  const filtered = items
+    .filter((item) => {
+      if (onlyPublicDomain && item.copyrighted) return false;
+      if (onlyModernKana && !item.orthography.includes('新字新仮名')) return false;
+
+      const initial = getKanaInitial(item.titleReading || item.title);
+      if (query.initial && query.initial !== 'すべて' && initial !== query.initial) {
+        return false;
+      }
+
+      if (keywordNorm) {
+        const target = normalizeForSearch(
+          `${item.title} ${item.titleReading} ${item.author} ${item.authorReading}`,
+        );
+        if (!target.includes(keywordNorm)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (a.titleReading || a.title).localeCompare(b.titleReading || b.title, 'ja'));
+
+  return {
+    items: filtered.slice(offset, offset + limit),
+    total: filtered.length,
+  };
+}
+
+async function ensureCatalogLoaded(cacheDir: string): Promise<AozoraCatalogItem[]> {
+  const hasCache = await tryLoadCacheFromDisk(cacheDir);
+  if (!hasCache) {
+    await syncAozoraCatalog(cacheDir, false);
+  }
+  return memoryCatalog ?? [];
+}
+
+export async function browseAozoraAuthors(
+  cacheDir: string,
+  query: AozoraBrowseAuthorsQuery,
+): Promise<AozoraAuthorSummary[]> {
+  const items = await ensureCatalogLoaded(cacheDir);
+  return browseAuthorsItems(items, query);
+}
+
+export async function getAozoraWorksByAuthor(
+  cacheDir: string,
+  query: AozoraWorksByAuthorQuery,
+): Promise<AozoraCatalogItem[]> {
+  const items = await ensureCatalogLoaded(cacheDir);
+  return getWorksByAuthorItems(items, query);
+}
+
+export async function browseAozoraWorks(
+  cacheDir: string,
+  query: AozoraBrowseWorksQuery,
+): Promise<AozoraBrowseWorksResult> {
+  const items = await ensureCatalogLoaded(cacheDir);
+  return browseWorksItems(items, query);
+}

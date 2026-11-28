@@ -1,0 +1,638 @@
+import React, { useEffect, useState } from 'react';
+import {
+  BookOpen,
+  CheckCircle2,
+  Download,
+  FileAudio,
+  FileText,
+  FolderOpen,
+  Loader2,
+  Subtitles,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  AozoraDocument,
+  AudiobookFormat,
+  BookExportContentMode,
+  BookExportFormat,
+  DictionaryEntry,
+  ExportAudiobookResult,
+  ExportBookResult,
+  ExportProgressEvent,
+  SubtitleMode,
+  TtsVoiceOption,
+  TtsVoiceSettings,
+} from '@shared/types';
+import { useI18n } from '../i18n';
+
+interface ExportModalProps {
+  open: boolean;
+  onClose: () => void;
+  document: AozoraDocument;
+  voiceSettings: TtsVoiceSettings;
+  engineBaseUrl: string;
+  voices: TtsVoiceOption[];
+  dictionary: DictionaryEntry[];
+  translationLang: string;
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}時間${m}分${s}秒`;
+  return `${m}分${s}秒`;
+}
+
+export const ExportModal: React.FC<ExportModalProps> = ({
+  open,
+  onClose,
+  document,
+  voiceSettings,
+  engineBaseUrl,
+  voices,
+  dictionary,
+  translationLang,
+}) => {
+  const { t } = useI18n();
+  const [exportTab, setExportTab] = useState<'audio' | 'book'>('audio');
+  const [outputDir, setOutputDir] = useState('');
+  const [format, setFormat] = useState<AudiobookFormat>('m4b');
+  const [speechSource, setSpeechSource] = useState<'original' | 'translation'>('original');
+  const [splitByChapter, setSplitByChapter] = useState(false);
+  const [normalizeLoudness, setNormalizeLoudness] = useState(true);
+  const [exportSrt, setExportSrt] = useState(true);
+  const [srtIncludeSpeaker, setSrtIncludeSpeaker] = useState(true);
+  const [srtMaxCharsPerLine, setSrtMaxCharsPerLine] = useState(24);
+  const [srtMode, setSrtMode] = useState<SubtitleMode>('original');
+  const [exportCredits, setExportCredits] = useState(true);
+
+  // 翻訳本書き出し用ステート
+  const [bookFormat, setBookFormat] = useState<BookExportFormat>('html');
+  const [bookContentMode, setBookContentMode] = useState<BookExportContentMode>('bilingual');
+  const [includeColophon, setIncludeColophon] = useState(true);
+  const [bookResult, setBookResult] = useState<ExportBookResult | null>(null);
+
+  const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState<ExportProgressEvent | null>(null);
+  const [result, setResult] = useState<ExportAudiobookResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const unsubscribe = window.aozoraApi.onExportProgress((ev) => {
+      setProgress(ev);
+    });
+    return () => unsubscribe();
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSelectDir = async () => {
+    const dir = await window.aozoraApi.selectOutputDirectory();
+    if (dir) setOutputDir(dir);
+  };
+
+  const handleStartExport = async () => {
+    if (!outputDir) {
+      const dir = await window.aozoraApi.selectOutputDirectory();
+      if (!dir) return;
+      setOutputDir(dir);
+      await runExport(dir);
+      return;
+    }
+    await runExport(outputDir);
+  };
+
+  const runExport = async (targetDir: string) => {
+    setExporting(true);
+    setError(null);
+    setResult(null);
+    setProgress({
+      phase: 'synthesizing',
+      current: 0,
+      total: document.lines.length,
+      cachedHits: 0,
+      message: '書き出しを準備しています...',
+    });
+
+    const voiceLabels: Record<string, string> = {};
+    for (const v of voices) {
+      voiceLabels[v.id] = v.label;
+    }
+
+    try {
+      const res = await window.aozoraApi.exportAudiobook({
+        document,
+        voiceSettings,
+        engineBaseUrl,
+        voiceLabels,
+        dictionary,
+        outputDir: targetDir,
+        format,
+        speechSource,
+        splitByChapter,
+        normalizeLoudness,
+        exportSrt,
+        srtIncludeSpeaker,
+        srtMaxCharsPerLine,
+        srtMode,
+        translationLang,
+        exportCredits,
+      });
+      setResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '書き出し中にエラーが発生しました。');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleStartBookExport = async () => {
+    let targetDir = outputDir;
+    if (!targetDir) {
+      const dir = await window.aozoraApi.selectOutputDirectory();
+      if (!dir) return;
+      setOutputDir(dir);
+      targetDir = dir;
+    }
+
+    setExporting(true);
+    setError(null);
+    setBookResult(null);
+    try {
+      const res = await window.aozoraApi.exportBook({
+        document,
+        outputDir: targetDir,
+        format: bookFormat,
+        contentMode: bookContentMode,
+        translationLang,
+        includeColophon,
+      });
+      setBookResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '本の書き出しに失敗しました。');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    await window.aozoraApi.cancelExportAudiobook();
+  };
+
+  const percent =
+    progress && progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+      <div className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+        {/* ヘッダ */}
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-400">
+              <FileAudio className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-100">{t('export.title')}</h3>
+              <p className="text-[11px] text-slate-400">
+                {document.title}（{document.author}） /{' '}
+                {t('editor.totalLines', { count: document.lines.length })}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* 書き出し種別タブ */}
+        <div className="grid grid-cols-2 border-b border-slate-800 bg-slate-950/60 p-1.5 text-xs">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => {
+              setExportTab('audio');
+              setError(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition ${
+              exportTab === 'audio'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FileAudio className="h-3.5 w-3.5" />
+            {t('export.tabAudio')}
+          </button>
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => {
+              setExportTab('book');
+              setError(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-semibold transition ${
+              exportTab === 'book'
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            {t('export.tabBook')}
+          </button>
+        </div>
+
+        {/* 本体 */}
+        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4 text-xs">
+          {/* 出力先フォルダ */}
+          <div className="space-y-1.5">
+            <label className="block font-semibold text-slate-300">{t('export.outputDir')}</label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={outputDir}
+                readOnly
+                placeholder={t('export.outputDirPlaceholder')}
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500"
+              />
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void handleSelectDir()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-indigo-400" />
+                {t('export.selectDir')}
+              </button>
+            </div>
+          </div>
+
+          {exportTab === 'book' ? (
+            <>
+              {/* 翻訳本・電子書籍出力設定 */}
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+                <div className="font-semibold text-slate-200">{t('export.bookFormat')}</div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['html', 'export.bookHtmlTitle', 'export.bookHtmlDesc'],
+                      ['md', 'export.bookMdTitle', 'export.bookMdDesc'],
+                      ['txt', 'export.bookTxtTitle', 'export.bookTxtDesc'],
+                    ] as const
+                  ).map(([fmt, titleKey, descKey]) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      disabled={exporting}
+                      onClick={() => setBookFormat(fmt)}
+                      className={`rounded-lg border p-2.5 text-left transition ${
+                        bookFormat === fmt
+                          ? 'border-sky-500 bg-sky-950/40 text-sky-200'
+                          : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="font-bold">{t(titleKey)}</div>
+                      <div className="mt-0.5 text-[10px] leading-snug opacity-80">{t(descKey)}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <span className="text-slate-400">{t('export.bookContentMode')}</span>
+                  <select
+                    value={bookContentMode}
+                    disabled={exporting}
+                    onChange={(e) => setBookContentMode(e.target.value as BookExportContentMode)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+                  >
+                    <option value="bilingual">
+                      {t('export.bookModeBilingual', { lang: translationLang.toUpperCase() })}
+                    </option>
+                    <option value="translation">
+                      {t('export.bookModeTranslation', { lang: translationLang.toUpperCase() })}
+                    </option>
+                    <option value="original">{t('export.bookModeOriginal')}</option>
+                  </select>
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2 pt-1 text-slate-300">
+                  <input
+                    type="checkbox"
+                    disabled={exporting}
+                    checked={includeColophon}
+                    onChange={(e) => setIncludeColophon(e.target.checked)}
+                    className="mt-0.5 accent-sky-500"
+                  />
+                  <span className="leading-relaxed">{t('export.bookColophon')}</span>
+                </label>
+              </div>
+
+              {error && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 text-rose-200">
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {bookResult?.success && (
+                <div className="space-y-2 rounded-xl border border-sky-500/40 bg-sky-950/30 p-3.5">
+                  <div className="flex items-center gap-2 font-semibold text-sky-300">
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>
+                      {t('export.bookDone', {
+                        translated: bookResult.translatedLines,
+                        total: bookResult.totalLines,
+                      })}
+                    </span>
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-slate-300">
+                    📖 {bookResult.bookFile}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void window.aozoraApi.openFolderInExplorer(bookResult.outputDir)}
+                    className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t('export.openFolder')}
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+          {/* オーディオ設定 */}
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div className="font-semibold text-slate-200">{t('export.audioSettings')}</div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('m4b')}
+                className={`rounded-lg border p-2.5 text-left transition ${
+                  format === 'm4b'
+                    ? 'border-emerald-500 bg-emerald-950/40 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <div className="font-bold">{t('export.m4bTitle')}</div>
+                <div className="mt-0.5 text-[11px] opacity-80">{t('export.m4bDesc')}</div>
+              </button>
+
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('mp3')}
+                className={`rounded-lg border p-2.5 text-left transition ${
+                  format === 'mp3'
+                    ? 'border-emerald-500 bg-emerald-950/40 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <div className="font-bold">{t('export.mp3Title')}</div>
+                <div className="mt-0.5 text-[11px] opacity-80">{t('export.mp3Desc')}</div>
+              </button>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400">{t('export.speechText')}</span>
+                <select
+                  value={speechSource}
+                  disabled={exporting}
+                  onChange={(e) => setSpeechSource(e.target.value as 'original' | 'translation')}
+                  className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+                >
+                  <option value="original">{t('export.speechOriginal')}</option>
+                  <option value="translation">
+                    {t('export.speechTranslation', { lang: translationLang.toUpperCase() })}
+                  </option>
+                </select>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  disabled={exporting}
+                  checked={normalizeLoudness}
+                  onChange={(e) => setNormalizeLoudness(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>{t('export.normalize')}</span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  disabled={exporting || document.chapters.length < 2}
+                  checked={splitByChapter}
+                  onChange={(e) => setSplitByChapter(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span className={document.chapters.length < 2 ? 'text-slate-500' : ''}>
+                  {t('export.splitChapter', { count: document.chapters.length })}
+                </span>
+              </label>
+            </div>
+          </div>
+
+          {/* 字幕（.srt）＆クレジット設定 */}
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div className="flex items-center justify-between">
+              <label className="flex cursor-pointer items-center gap-2 font-semibold text-slate-200">
+                <input
+                  type="checkbox"
+                  disabled={exporting}
+                  checked={exportSrt}
+                  onChange={(e) => setExportSrt(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                <Subtitles className="h-4 w-4 text-indigo-400" />
+                <span>{t('export.srtToggle')}</span>
+              </label>
+            </div>
+
+            {exportSrt && (
+              <div className="space-y-2.5 border-t border-slate-800/80 pt-2.5 pl-6">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                    <input
+                      type="checkbox"
+                      disabled={exporting}
+                      checked={srtIncludeSpeaker}
+                      onChange={(e) => setSrtIncludeSpeaker(e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    {t('export.srtSpeaker')}
+                  </label>
+
+                  <label className="flex items-center gap-1.5 text-slate-300">
+                    <span>{t('export.srtMaxChars')}</span>
+                    <input
+                      type="number"
+                      min={10}
+                      max={60}
+                      disabled={exporting}
+                      value={srtMaxCharsPerLine}
+                      onChange={(e) => setSrtMaxCharsPerLine(Number(e.target.value) || 24)}
+                      className="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-center text-slate-100"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400">{t('export.srtModeLabel')}</span>
+                  <select
+                    value={srtMode}
+                    disabled={exporting}
+                    onChange={(e) => setSrtMode(e.target.value as SubtitleMode)}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+                  >
+                    <option value="original">{t('export.srtOriginal')}</option>
+                    <option value="translation">
+                      {t('export.srtTranslation', { lang: translationLang.toUpperCase() })}
+                    </option>
+                    <option value="bilingual">
+                      {t('export.srtBilingual', { lang: translationLang.toUpperCase() })}
+                    </option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <label className="flex cursor-pointer items-center gap-2 border-t border-slate-800/80 pt-2.5 text-slate-300">
+              <input
+                type="checkbox"
+                disabled={exporting}
+                checked={exportCredits}
+                onChange={(e) => setExportCredits(e.target.checked)}
+                className="accent-indigo-500"
+              />
+              <FileText className="h-3.5 w-3.5 text-slate-400" />
+              <span>{t('export.creditsToggle')}</span>
+            </label>
+          </div>
+
+          {/* 進捗表示 */}
+          {progress && (
+            <div className="space-y-2 rounded-xl border border-indigo-500/30 bg-indigo-950/30 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-indigo-200">{progress.message}</span>
+                <span className="font-mono text-indigo-300">{percent}%</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-indigo-500 transition-all duration-200"
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {t('export.cacheInfo', { hits: progress.cachedHits })}
+              </div>
+            </div>
+          )}
+
+          {/* エラー表示 */}
+          {error && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 text-rose-200">
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {/* 完了サマリー */}
+          {result?.success && (
+            <div className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3.5">
+              <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                <CheckCircle2 className="h-4 w-4" />
+                <span>
+                  {t('export.doneSummary', {
+                    duration: formatDuration(result.totalDurationMs),
+                    hits: result.cachedHits,
+                  })}
+                </span>
+              </div>
+              <ul className="space-y-0.5 text-[11px] text-slate-300">
+                {result.audioFiles.slice(0, 3).map((f) => (
+                  <li key={f} className="truncate font-mono">
+                    🎵 {f}
+                  </li>
+                ))}
+                {result.audioFiles.length > 3 && (
+                  <li className="text-slate-400">+{result.audioFiles.length - 3} files</li>
+                )}
+                {result.srtFile && <li className="truncate font-mono">📝 {result.srtFile}</li>}
+                {result.creditsFile && (
+                  <li className="truncate font-mono">📄 {result.creditsFile}</li>
+                )}
+              </ul>
+              <button
+                type="button"
+                onClick={() => void window.aozoraApi.openFolderInExplorer(result.outputDir)}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t('export.openFolder')}
+              </button>
+            </div>
+          )}
+            </>
+          )}
+        </div>
+
+        {/* フッタ */}
+        <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-5 py-3.5">
+          {exporting && exportTab === 'audio' ? (
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              {t('export.cancel')}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={onClose}
+                className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50"
+              >
+                {t('export.close')}
+              </button>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() =>
+                  void (exportTab === 'book' ? handleStartBookExport() : handleStartExport())
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                  exportTab === 'book'
+                    ? 'bg-sky-600 hover:bg-sky-500'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
+              >
+                {exporting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {exportTab === 'book' ? t('export.bookStart') : t('export.start')}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

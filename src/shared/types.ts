@@ -1,0 +1,426 @@
+import type { TtsEngineId } from './ttsEngines';
+
+export type { TtsEngineId };
+
+export type ScriptLineType = 'chapter' | 'narration' | 'dialogue';
+
+export interface ScriptLine {
+  id: string;
+  index: number;
+  type: ScriptLineType;
+  chapterIndex: number;
+  /** 話者キャラクター名（Phase 3のAI配役で登場人物名が入る） */
+  character: string;
+  /** 画面表示・字幕（.srt）用の綺麗なテキスト */
+  displayText: string;
+  /** ルビ展開済みの音声合成用テキスト */
+  readingText: string;
+  /** ユーザーが手動修正した読み上げテキスト */
+  customReadingText?: string;
+  /** 言語コードごとの翻訳文（例: { en: "...", zh: "..." }） */
+  translations?: Record<string, string>;
+  /** 行単位で声を変えたい場合のオーバーライド（統一voiceId） */
+  voiceIdOverride?: string;
+  /** この行が段落の最後かどうか */
+  isParagraphEnd: boolean;
+}
+
+export type FontPresetId = 'sans' | 'serif' | 'ud' | 'mono';
+export type FontSizeId = 'sm' | 'base' | 'lg' | 'xl';
+export type ReadingDisplayMode = 'plain' | 'furigana' | 'romaji-ruby' | 'romaji-line';
+export type WritingMode = 'horizontal' | 'vertical';
+export type ThemeId = 'default' | 'black' | 'pink';
+
+export interface MorphemeToken {
+  surface: string;
+  hiragana: string;
+  romaji: string;
+  pos: string;
+  hasKanji: boolean;
+  isSymbol: boolean;
+}
+
+export interface DisplaySettings {
+  fontPreset: FontPresetId;
+  fontSize: FontSizeId;
+  readingMode: ReadingDisplayMode;
+  writingMode: WritingMode;
+  showDisplayText: boolean;
+  showReadingText: boolean;
+  showTranslation: boolean;
+  translationLang: string;
+  showSamples?: boolean;
+  theme?: ThemeId;
+}
+
+export interface ChapterInfo {
+  index: number;
+  title: string;
+  startLineIndex: number;
+}
+
+export interface AozoraDocument {
+  id: string;
+  title: string;
+  author: string;
+  sourceUrl?: string;
+  sourceType: 'aozora-url' | 'local-file' | 'sample';
+  /** 青空文庫の底本・入力者・校正者などの奥付情報（取り扱い規準のクレジット保持用） */
+  colophon?: string;
+  lines: ScriptLine[];
+  chapters: ChapterInfo[];
+}
+
+export interface DictionaryEntry {
+  id: string;
+  surface: string;
+  reading: string;
+}
+
+/** 全TTSエンジン共通の話者・スタイル選択肢 */
+export interface TtsVoiceOption {
+  /** エンジン固有の識別子をエンコードした一意キー */
+  id: string;
+  speakerName: string;
+  styleName: string;
+  label: string;
+}
+
+export interface TtsEngineStatus {
+  engine: TtsEngineId;
+  connected: boolean;
+  version?: string;
+  baseUrl: string;
+  error?: string;
+}
+
+export interface TtsVoiceSettings {
+  engine: TtsEngineId;
+  voiceId: string;
+  dialogueVoiceId?: string | null;
+  /** 登場人物ごとの声割り当てマップ (characterName -> voiceId) */
+  characterVoiceMap?: Record<string, string>;
+  speedScale: number;
+  pitchScale: number;
+  intonationScale: number;
+  volumeScale: number;
+  /** Style-Bert-VITS2 用の感情スタイル強度 */
+  styleWeight: number;
+  pauseSentenceMs: number;
+  pauseParagraphMs: number;
+  pauseChapterMs: number;
+}
+
+export type AiProviderId = 'gemini' | 'openai' | 'deepl' | 'local';
+export type LlmProviderId = 'gemini' | 'openai' | 'local';
+
+export interface AiSettingsPublic {
+  llmProvider: LlmProviderId;
+  translationProvider: AiProviderId;
+  geminiModel: string;
+  openaiModel: string;
+  localBaseUrl: string;
+  localModel: string;
+  hasGeminiKey: boolean;
+  hasOpenAiKey: boolean;
+  hasDeepLKey: boolean;
+  hasLocalApiKey: boolean;
+}
+
+export interface SaveAiSettingsRequest {
+  llmProvider?: LlmProviderId;
+  translationProvider?: AiProviderId;
+  geminiModel?: string;
+  openaiModel?: string;
+  localBaseUrl?: string;
+  localModel?: string;
+  /** 空文字なら削除、undefinedなら変更なし */
+  geminiApiKey?: string;
+  openaiApiKey?: string;
+  deeplApiKey?: string;
+  localApiKey?: string;
+}
+
+export interface LocalAiCheckResult {
+  connected: boolean;
+  baseUrl: string;
+  models: string[];
+  error?: string;
+}
+
+export interface CastCharacter {
+  name: string;
+  gender: 'male' | 'female' | 'unknown';
+  description?: string;
+  lineCount: number;
+}
+
+export interface AutoCastResult {
+  characters: CastCharacter[];
+  assignments: Record<number, string>;
+  cancelled?: boolean;
+}
+
+export interface TranslateDocumentRequest {
+  document: AozoraDocument;
+  targetLang: string;
+  onlyMissing?: boolean;
+}
+
+export interface TranslateDocumentResult {
+  translations: Record<number, string>;
+  targetLang: string;
+  translatedCount: number;
+  cancelled?: boolean;
+  /** 途中でエラーが発生した場合でも、それまでの翻訳結果を保持しつつエラー詳細を返す */
+  partialError?: string;
+}
+
+export interface AiTaskProgressEvent {
+  task: 'cast' | 'translate';
+  current: number;
+  total: number;
+  message: string;
+}
+
+export interface SynthesizeRequest {
+  engine: TtsEngineId;
+  baseUrl?: string;
+  text: string;
+  voiceId: string;
+  speedScale: number;
+  pitchScale: number;
+  intonationScale: number;
+  volumeScale: number;
+  styleWeight?: number;
+}
+
+export interface SynthesizeResponse {
+  /** Base64エンコードされたWAV音声データ */
+  audioBase64: string;
+  mimeType: 'audio/wav';
+}
+
+export interface AivisModelInstallResult {
+  success: boolean;
+  message: string;
+  source: string;
+}
+
+export interface AozoraSampleItem {
+  id: string;
+  title: string;
+  author: string;
+  url: string;
+  description: string;
+}
+
+export interface AozoraCatalogItem {
+  workId: string;
+  title: string;
+  titleReading: string;
+  subtitle?: string;
+  author: string;
+  authorReading: string;
+  orthography: string;
+  copyrighted: boolean;
+  cardUrl: string;
+  xhtmlUrl?: string;
+  textZipUrl?: string;
+}
+
+export interface AozoraCatalogStatus {
+  loaded: boolean;
+  totalWorks: number;
+  updatedAt?: string;
+}
+
+export interface AozoraSearchQuery {
+  keyword: string;
+  onlyPublicDomain?: boolean;
+  onlyModernKana?: boolean;
+  limit?: number;
+}
+
+export interface AozoraSearchResult {
+  items: AozoraCatalogItem[];
+  totalMatched: number;
+  catalogTotal: number;
+}
+
+export interface AozoraAuthorSummary {
+  author: string;
+  authorReading: string;
+  workCount: number;
+}
+
+export interface AozoraBrowseAuthorsQuery {
+  initial: string;
+  keyword?: string;
+  onlyPublicDomain?: boolean;
+  onlyModernKana?: boolean;
+}
+
+export interface AozoraWorksByAuthorQuery {
+  author: string;
+  onlyPublicDomain?: boolean;
+  onlyModernKana?: boolean;
+}
+
+export interface AozoraBrowseWorksQuery {
+  initial: string;
+  keyword?: string;
+  onlyPublicDomain?: boolean;
+  onlyModernKana?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface AozoraBrowseWorksResult {
+  items: AozoraCatalogItem[];
+  total: number;
+}
+
+// ============================================================
+// Phase 2: オーディオブック＆字幕（.srt）書き出し型定義
+// ============================================================
+
+export type AudiobookFormat = 'mp3' | 'm4b';
+export type SubtitleMode = 'original' | 'translation' | 'bilingual';
+
+export interface ExportAudiobookRequest {
+  document: AozoraDocument;
+  voiceSettings: TtsVoiceSettings;
+  engineBaseUrl?: string;
+  voiceLabels: Record<string, string>;
+  dictionary: DictionaryEntry[];
+  outputDir: string;
+  format: AudiobookFormat;
+  splitByChapter: boolean;
+  normalizeLoudness: boolean;
+  /** 読み上げに使用するテキスト: 'original' (日本語) または 'translation' (多言語) */
+  speechSource?: 'original' | 'translation';
+  exportSrt: boolean;
+  srtIncludeSpeaker: boolean;
+  srtMaxCharsPerLine: number;
+  srtMode: SubtitleMode;
+  translationLang: string;
+  exportCredits: boolean;
+}
+
+export interface ExportProgressEvent {
+  phase: 'synthesizing' | 'merging' | 'subtitles' | 'done' | 'cancelled' | 'error';
+  current: number;
+  total: number;
+  cachedHits: number;
+  message: string;
+}
+
+export interface ExportAudiobookResult {
+  success: boolean;
+  cancelled?: boolean;
+  outputDir: string;
+  audioFiles: string[];
+  srtFile?: string;
+  creditsFile?: string;
+  totalDurationMs: number;
+  cachedHits: number;
+  error?: string;
+}
+
+export type BookExportFormat = 'html' | 'md' | 'txt';
+export type BookExportContentMode = 'translation' | 'bilingual' | 'original';
+
+export interface ExportBookRequest {
+  document: AozoraDocument;
+  outputDir: string;
+  format: BookExportFormat;
+  contentMode: BookExportContentMode;
+  translationLang: string;
+  includeColophon: boolean;
+}
+
+export interface ExportBookResult {
+  success: boolean;
+  outputDir: string;
+  bookFile: string;
+  translatedLines: number;
+  totalLines: number;
+}
+
+// ============================================================
+// マイライブラリ（保存済みプロジェクト）型定義
+// ============================================================
+
+export interface SavedBookProject {
+  id: string;
+  savedAt: string;
+  document: AozoraDocument;
+  characters: CastCharacter[];
+  characterVoiceMap: Record<string, string>;
+  dictionary: DictionaryEntry[];
+  engine: TtsEngineId;
+  voiceId: string;
+  dialogueVoiceId?: string | null;
+}
+
+export interface LibraryBookSummary {
+  id: string;
+  title: string;
+  author: string;
+  lineCount: number;
+  chapterCount: number;
+  characterCount: number;
+  translatedLangs: string[];
+  savedAt: string;
+}
+
+export interface AozoraApi {
+  loadFromUrl: (url: string) => Promise<AozoraDocument>;
+  loadLocalFile: () => Promise<AozoraDocument | null>;
+  loadBuiltInDemo: () => Promise<AozoraDocument>;
+  getAozoraCatalogStatus: () => Promise<AozoraCatalogStatus>;
+  syncAozoraCatalog: (forceRefresh?: boolean) => Promise<AozoraCatalogStatus>;
+  searchAozoraCatalog: (query: AozoraSearchQuery) => Promise<AozoraSearchResult>;
+  browseAozoraAuthors: (query: AozoraBrowseAuthorsQuery) => Promise<AozoraAuthorSummary[]>;
+  getAozoraWorksByAuthor: (query: AozoraWorksByAuthorQuery) => Promise<AozoraCatalogItem[]>;
+  browseAozoraWorks: (query: AozoraBrowseWorksQuery) => Promise<AozoraBrowseWorksResult>;
+  checkTtsEngine: (engine: TtsEngineId, baseUrl?: string) => Promise<TtsEngineStatus>;
+  getTtsVoices: (engine: TtsEngineId, baseUrl?: string) => Promise<TtsVoiceOption[]>;
+  synthesizeSpeech: (req: SynthesizeRequest) => Promise<SynthesizeResponse>;
+  installAivisHubModel: (input: string, baseUrl?: string) => Promise<AivisModelInstallResult>;
+  installAivisLocalModel: (baseUrl?: string) => Promise<AivisModelInstallResult | null>;
+  getAiSettings: () => Promise<AiSettingsPublic>;
+  saveAiSettings: (req: SaveAiSettingsRequest) => Promise<AiSettingsPublic>;
+  checkLocalAi: (baseUrl?: string, apiKeyOverride?: string) => Promise<LocalAiCheckResult>;
+  runAutoCast: (doc: AozoraDocument) => Promise<AutoCastResult>;
+  runTranslateDocument: (req: TranslateDocumentRequest) => Promise<TranslateDocumentResult>;
+  cancelAiTask: () => Promise<void>;
+  onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => () => void;
+  selectOutputDirectory: () => Promise<string | null>;
+  exportAudiobook: (req: ExportAudiobookRequest) => Promise<ExportAudiobookResult>;
+  exportBook: (req: ExportBookRequest) => Promise<ExportBookResult>;
+  cancelExportAudiobook: () => Promise<void>;
+  onExportProgress: (listener: (event: ExportProgressEvent) => void) => () => void;
+  openFolderInExplorer: (folderPath: string) => Promise<void>;
+  openExternalUrl: (url: string) => Promise<void>;
+  listLibraryBooks: () => Promise<LibraryBookSummary[]>;
+  saveLibraryBook: (project: SavedBookProject) => Promise<LibraryBookSummary>;
+  loadLibraryBook: (id: string) => Promise<SavedBookProject>;
+  deleteLibraryBook: (id: string) => Promise<void>;
+  analyzeMorphemesBatch: (texts: string[]) => Promise<Record<string, MorphemeToken[]>>;
+  setUnsavedState: (hasUnsaved: boolean, title?: string) => void;
+  onRequestSaveBeforeClose: (listener: () => Promise<void> | void) => () => void;
+  notifySaveBeforeCloseDone: (success: boolean) => void;
+  setUiLocale: (locale: import('./locales').UiLocale) => void;
+  setShowSamplesMenu: (show: boolean) => void;
+  onToggleShowSamples: (listener: (show: boolean) => void) => () => void;
+  setThemeMenu: (theme: ThemeId) => void;
+  onChangeTheme: (listener: (theme: ThemeId) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    aozoraApi: AozoraApi;
+  }
+}

@@ -1,0 +1,188 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { safeStorage } from 'electron';
+import type {
+  AiProviderId,
+  AiSettingsPublic,
+  LlmProviderId,
+  SaveAiSettingsRequest,
+} from '../../src/shared/types';
+
+interface StoredSettingsFile {
+  llmProvider: LlmProviderId;
+  translationProvider: AiProviderId;
+  geminiModel: string;
+  openaiModel: string;
+  localBaseUrl: string;
+  localModel: string;
+  encryptedKeys: {
+    gemini?: string;
+    openai?: string;
+    deepl?: string;
+    local?: string;
+  };
+  /** safeStorage が利用不可な環境向けフォールバック */
+  plainKeys?: {
+    gemini?: string;
+    openai?: string;
+    deepl?: string;
+    local?: string;
+  };
+}
+
+export interface ResolvedAiSecrets {
+  llmProvider: LlmProviderId;
+  translationProvider: AiProviderId;
+  geminiModel: string;
+  openaiModel: string;
+  localBaseUrl: string;
+  localModel: string;
+  geminiApiKey?: string;
+  openaiApiKey?: string;
+  deeplApiKey?: string;
+  localApiKey?: string;
+}
+
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const DEFAULT_LOCAL_BASE_URL = 'http://127.0.0.1:11434/v1';
+
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-1.5-flash',
+]);
+
+const DEFAULT_STORED: StoredSettingsFile = {
+  llmProvider: 'gemini',
+  translationProvider: 'gemini',
+  geminiModel: DEFAULT_GEMINI_MODEL,
+  openaiModel: 'gpt-4o-mini',
+  localBaseUrl: DEFAULT_LOCAL_BASE_URL,
+  localModel: '',
+  encryptedKeys: {},
+};
+
+function encryptSecret(value: string): { encrypted?: string; plain?: string } {
+  if (safeStorage.isEncryptionAvailable()) {
+    return { encrypted: safeStorage.encryptString(value).toString('base64') };
+  }
+  return { plain: value };
+}
+
+function decryptSecret(encrypted?: string, plain?: string): string | undefined {
+  if (encrypted && safeStorage.isEncryptionAvailable()) {
+    try {
+      return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
+    } catch {
+      return undefined;
+    }
+  }
+  return plain;
+}
+
+async function readStore(filePath: string): Promise<StoredSettingsFile> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredSettingsFile>;
+    const rawGeminiModel = parsed.geminiModel?.trim();
+    const geminiModel =
+      !rawGeminiModel || DEPRECATED_GEMINI_MODELS.has(rawGeminiModel)
+        ? DEFAULT_GEMINI_MODEL
+        : rawGeminiModel;
+    return {
+      ...DEFAULT_STORED,
+      ...parsed,
+      geminiModel,
+      localBaseUrl: parsed.localBaseUrl?.trim() || DEFAULT_LOCAL_BASE_URL,
+      localModel: parsed.localModel?.trim() ?? '',
+      encryptedKeys: { ...(parsed.encryptedKeys ?? {}) },
+      plainKeys: { ...(parsed.plainKeys ?? {}) },
+    };
+  } catch {
+    return { ...DEFAULT_STORED, encryptedKeys: {}, plainKeys: {} };
+  }
+}
+
+export async function getResolvedAiSecrets(userDataDir: string): Promise<ResolvedAiSecrets> {
+  const filePath = path.join(userDataDir, 'ai-settings.json');
+  const stored = await readStore(filePath);
+  return {
+    llmProvider: stored.llmProvider,
+    translationProvider: stored.translationProvider,
+    geminiModel: stored.geminiModel,
+    openaiModel: stored.openaiModel,
+    localBaseUrl: stored.localBaseUrl,
+    localModel: stored.localModel,
+    geminiApiKey: decryptSecret(stored.encryptedKeys.gemini, stored.plainKeys?.gemini),
+    openaiApiKey: decryptSecret(stored.encryptedKeys.openai, stored.plainKeys?.openai),
+    deeplApiKey: decryptSecret(stored.encryptedKeys.deepl, stored.plainKeys?.deepl),
+    localApiKey: decryptSecret(stored.encryptedKeys.local, stored.plainKeys?.local),
+  };
+}
+
+export async function getPublicAiSettings(userDataDir: string): Promise<AiSettingsPublic> {
+  const resolved = await getResolvedAiSecrets(userDataDir);
+  return {
+    llmProvider: resolved.llmProvider,
+    translationProvider: resolved.translationProvider,
+    geminiModel: resolved.geminiModel,
+    openaiModel: resolved.openaiModel,
+    localBaseUrl: resolved.localBaseUrl,
+    localModel: resolved.localModel,
+    hasGeminiKey: Boolean(resolved.geminiApiKey),
+    hasOpenAiKey: Boolean(resolved.openaiApiKey),
+    hasDeepLKey: Boolean(resolved.deeplApiKey),
+    hasLocalApiKey: Boolean(resolved.localApiKey),
+  };
+}
+
+export async function saveAiSettings(
+  userDataDir: string,
+  req: SaveAiSettingsRequest,
+): Promise<AiSettingsPublic> {
+  const filePath = path.join(userDataDir, 'ai-settings.json');
+  const stored = await readStore(filePath);
+
+  if (req.llmProvider) stored.llmProvider = req.llmProvider;
+  if (req.translationProvider) stored.translationProvider = req.translationProvider;
+  if (req.geminiModel?.trim()) stored.geminiModel = req.geminiModel.trim();
+  if (req.openaiModel?.trim()) stored.openaiModel = req.openaiModel.trim();
+  if (req.localBaseUrl !== undefined) {
+    stored.localBaseUrl = req.localBaseUrl.trim() || DEFAULT_LOCAL_BASE_URL;
+  }
+  if (req.localModel !== undefined) {
+    stored.localModel = req.localModel.trim();
+  }
+
+  const updateKey = (
+    slot: 'gemini' | 'openai' | 'deepl' | 'local',
+    incoming: string | undefined,
+  ) => {
+    if (incoming === undefined) return;
+    const trimmed = incoming.trim();
+    if (!trimmed) {
+      delete stored.encryptedKeys[slot];
+      if (stored.plainKeys) delete stored.plainKeys[slot];
+      return;
+    }
+    const enc = encryptSecret(trimmed);
+    if (enc.encrypted) {
+      stored.encryptedKeys[slot] = enc.encrypted;
+      if (stored.plainKeys) delete stored.plainKeys[slot];
+    } else if (enc.plain) {
+      stored.plainKeys = stored.plainKeys ?? {};
+      stored.plainKeys[slot] = enc.plain;
+      delete stored.encryptedKeys[slot];
+    }
+  };
+
+  updateKey('gemini', req.geminiApiKey);
+  updateKey('openai', req.openaiApiKey);
+  updateKey('deepl', req.deeplApiKey);
+  updateKey('local', req.localApiKey);
+
+  await fs.mkdir(userDataDir, { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(stored, null, 2), 'utf-8');
+
+  return getPublicAiSettings(userDataDir);
+}

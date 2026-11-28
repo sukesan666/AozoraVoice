@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import type { ScriptLine } from '../../src/shared/types';
+import {
+  buildCreditsText,
+  buildFfmetadataContent,
+  buildSrtContent,
+  createSilenceWavBuffer,
+  formatSrtTimestamp,
+  parseWavHeader,
+  wrapSubtitleText,
+} from './audiobookExporter';
+
+describe('audiobookExporter', () => {
+  it('無音WAV生成とヘッダ解析で正確な再生時間（ミリ秒）を取得できる', () => {
+    const wav = createSilenceWavBuffer(1250, 24000, 1, 16);
+    const info = parseWavHeader(wav);
+    expect(info.sampleRate).toBe(24000);
+    expect(info.numChannels).toBe(1);
+    expect(info.bitsPerSample).toBe(16);
+    expect(info.durationMs).toBe(1250);
+  });
+
+  it('SRTタイムスタンプと折り返し・バイリンガル字幕を正しく生成できる', () => {
+    expect(formatSrtTimestamp(0)).toBe('00:00:00,000');
+    expect(formatSrtTimestamp(3661520)).toBe('01:01:01,520');
+
+    expect(wrapSubtitleText('メロスは激怒した。必ず王を除かねばならぬ。', 12)).toBe(
+      'メロスは激怒した。\n必ず王を除かねばならぬ。',
+    );
+
+    const line: ScriptLine = {
+      id: 'line-0',
+      index: 0,
+      type: 'dialogue',
+      chapterIndex: 1,
+      character: 'メロス',
+      displayText: '「呆れた王だ。」',
+      readingText: '「あきれた王だ。」',
+      translations: { en: 'What an absurd king.' },
+      isParagraphEnd: true,
+    };
+
+    const srt = buildSrtContent([{ index: 0, startMs: 1000, endMs: 3500, line }], {
+      includeSpeaker: true,
+      maxCharsPerLine: 25,
+      mode: 'bilingual',
+      translationLang: 'en',
+    });
+
+    expect(srt).toContain('00:00:01,000 --> 00:00:03,500');
+    expect(srt).toContain('メロス：「呆れた王だ。」');
+    expect(srt).toContain('What an absurd king.');
+  });
+
+  it('FFMETADATAチャプターとクレジットテキストを生成できる', () => {
+    const meta = buildFfmetadataContent('走れメロス', '太宰 治', [
+      { title: '一', startMs: 0, endMs: 60000 },
+    ]);
+    expect(meta).toContain(';FFMETADATA1');
+    expect(meta).toContain('title=走れメロス');
+    expect(meta).toContain('[CHAPTER]');
+    expect(meta).toContain('END=60000');
+
+    const credits = buildCreditsText({
+      title: '走れメロス',
+      author: '太宰 治',
+      engineName: 'VOICEVOX',
+      usedVoices: ['ずんだもん（ノーマル）'],
+    });
+    expect(credits).toContain('VOICEVOX:ずんだもん（ノーマル）');
+  });
+});

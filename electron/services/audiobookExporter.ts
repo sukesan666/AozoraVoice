@@ -1,0 +1,701 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import ffmpegPath from 'ffmpeg-static';
+import { applyDictionary } from '../../src/shared/aozoraParser';
+import { getEnginePreset } from '../../src/shared/ttsEngines';
+import type {
+  ExportAudiobookRequest,
+  ExportAudiobookResult,
+  ExportProgressEvent,
+  ScriptLine,
+  SubtitleMode,
+} from '../../src/shared/types';
+import { synthesizeSpeech, type TtsServiceAuth } from './ttsService';
+
+export interface WavFormatInfo {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+  byteRate: number;
+  dataSize: number;
+  durationMs: number;
+}
+
+export interface TimedSubtitleEntry {
+  index: number;
+  startMs: number;
+  endMs: number;
+  line: ScriptLine;
+}
+
+let activeExportCancelled = false;
+
+export function cancelCurrentExport() {
+  activeExportCancelled = true;
+}
+
+/**
+ * WAVバイナリのヘッダを解析してフォーマットと正確な再生時間（ミリ秒）を取得する
+ */
+export function parseWavHeader(buf: Buffer): WavFormatInfo {
+  if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('有効なWAVファイルではありません。');
+  }
+
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+  let byteRate = 48000;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const chunkDataStart = offset + 8;
+
+    if (chunkId === 'fmt ' && chunkDataStart + 16 <= buf.length) {
+      numChannels = buf.readUInt16LE(chunkDataStart + 2);
+      sampleRate = buf.readUInt32LE(chunkDataStart + 4);
+      byteRate = buf.readUInt32LE(chunkDataStart + 8);
+      bitsPerSample = buf.readUInt16LE(chunkDataStart + 14);
+    } else if (chunkId === 'data') {
+      dataSize = Math.min(chunkSize, buf.length - chunkDataStart);
+      break;
+    }
+
+    offset = chunkDataStart + chunkSize + (chunkSize % 2);
+  }
+
+  const effectiveByteRate = byteRate > 0 ? byteRate : sampleRate * numChannels * (bitsPerSample / 8);
+  const durationMs = effectiveByteRate > 0 ? Math.round((dataSize / effectiveByteRate) * 1000) : 0;
+
+  return {
+    sampleRate,
+    numChannels,
+    bitsPerSample,
+    byteRate: effectiveByteRate,
+    dataSize,
+    durationMs,
+  };
+}
+
+/**
+ * 指定フォーマット・指定ミリ秒の無音PCM WAVバッファを生成する
+ */
+export function createSilenceWavBuffer(
+  durationMs: number,
+  sampleRate = 24000,
+  numChannels = 1,
+  bitsPerSample = 16,
+): Buffer {
+  const bytesPerSample = bitsPerSample / 8;
+  const blockAlign = numChannels * bytesPerSample;
+  const numSamples = Math.max(1, Math.round((sampleRate * durationMs) / 1000));
+  const dataSize = numSamples * blockAlign;
+  const byteRate = sampleRate * blockAlign;
+
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16); // PCM fmt chunk size
+  buf.writeUInt16LE(1, 20); // PCM format
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataSize, 40);
+  // データ部は Buffer.alloc により 0（無音）で初期化済み
+  return buf;
+}
+
+/**
+ * ミリ秒を SRT タイムスタンプ形式 (HH:MM:SS,mmm) に変換する
+ */
+export function formatSrtTimestamp(totalMs: number): string {
+  const clamped = Math.max(0, Math.round(totalMs));
+  const ms = clamped % 1000;
+  const totalSec = Math.floor(clamped / 1000);
+  const sec = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const min = totalMin % 60;
+  const hour = Math.floor(totalMin / 60);
+
+  return (
+    `${String(hour).padStart(2, '0')}:` +
+    `${String(min).padStart(2, '0')}:` +
+    `${String(sec).padStart(2, '0')},` +
+    `${String(ms).padStart(3, '0')}`
+  );
+}
+
+/**
+ * 長い字幕テキストを指定文字数で自然に折り返す
+ */
+export function wrapSubtitleText(text: string, maxCharsPerLine: number): string {
+  const clean = text.trim();
+  if (maxCharsPerLine <= 0 || clean.length <= maxCharsPerLine) {
+    return clean;
+  }
+
+  const lines: string[] = [];
+  let remaining = clean;
+
+  while (remaining.length > maxCharsPerLine) {
+    // 句読点やスペースがあればそこで切る（後半半分の中で探す）
+    const slice = remaining.slice(0, maxCharsPerLine + 1);
+    const minBreak = Math.floor(maxCharsPerLine * 0.5);
+    let breakAt = -1;
+
+    for (let i = slice.length - 1; i >= minBreak; i--) {
+      const ch = slice[i];
+      if (ch === '。' || ch === '、' || ch === '！' || ch === '？' || ch === ' ' || ch === '　') {
+        breakAt = i + 1;
+        break;
+      }
+    }
+
+    if (breakAt === -1) {
+      breakAt = maxCharsPerLine;
+    }
+
+    lines.push(remaining.slice(0, breakAt).trim());
+    remaining = remaining.slice(breakAt).trim();
+  }
+
+  if (remaining) {
+    lines.push(remaining);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * SRT字幕ファイルの中身を生成する
+ */
+export function buildSrtContent(
+  entries: TimedSubtitleEntry[],
+  options: {
+    includeSpeaker: boolean;
+    maxCharsPerLine: number;
+    mode: SubtitleMode;
+    translationLang: string;
+  },
+): string {
+  const blocks: string[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const original = entry.line.displayText.trim();
+    const translated = entry.line.translations?.[options.translationLang]?.trim() ?? '';
+
+    const speakerPrefix =
+      options.includeSpeaker && entry.line.type === 'dialogue' && entry.line.character
+        ? `${entry.line.character}：`
+        : '';
+
+    let body = '';
+    if (options.mode === 'translation') {
+      const text = translated || original;
+      body = wrapSubtitleText(`${speakerPrefix}${text}`, options.maxCharsPerLine);
+    } else if (options.mode === 'bilingual') {
+      const origLine = wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine);
+      body = translated
+        ? `${origLine}\n${wrapSubtitleText(translated, options.maxCharsPerLine)}`
+        : origLine;
+    } else {
+      body = wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine);
+    }
+
+    blocks.push(
+      `${i + 1}\n${formatSrtTimestamp(entry.startMs)} --> ${formatSrtTimestamp(entry.endMs)}\n${body}`,
+    );
+  }
+
+  return `${blocks.join('\n\n')}\n`;
+}
+
+/**
+ * M4B チャプター埋め込み用の FFMETADATA1 テキストを生成する
+ */
+export function buildFfmetadataContent(
+  title: string,
+  author: string,
+  chapters: Array<{ title: string; startMs: number; endMs: number }>,
+): string {
+  const escapeMeta = (s: string) => s.replace(/([=;#\\\n])/g, '\\$1');
+  const lines = [
+    ';FFMETADATA1',
+    `title=${escapeMeta(title)}`,
+    `artist=${escapeMeta(author)}`,
+    `album=${escapeMeta(title)}`,
+    'genre=Audiobook',
+  ];
+
+  for (const ch of chapters) {
+    lines.push(
+      '',
+      '[CHAPTER]',
+      'TIMEBASE=1/1000',
+      `START=${Math.max(0, Math.round(ch.startMs))}`,
+      `END=${Math.max(Math.round(ch.startMs) + 1, Math.round(ch.endMs))}`,
+      `title=${escapeMeta(ch.title)}`,
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * クレジット表記テキスト（動画概要欄・配布用）を生成する
+ */
+export function buildCreditsText(params: {
+  title: string;
+  author: string;
+  sourceUrl?: string;
+  engineName: string;
+  usedVoices: string[];
+}): string {
+  const voiceLines =
+    params.usedVoices.length > 0
+      ? params.usedVoices.map((v) => `  - ${params.engineName}:${v}`).join('\n')
+      : `  - ${params.engineName}`;
+
+  const sourceLine = params.sourceUrl ? `出典: 青空文庫 (${params.sourceUrl})` : '出典: 青空文庫 / ローカルテキスト';
+
+  return [
+    '========================================',
+    'クレジット表記（動画概要欄・配布用）',
+    '========================================',
+    `作品名: ${params.title}`,
+    `著者: ${params.author}`,
+    sourceLine,
+    '',
+    '音声合成:',
+    voiceLines,
+    '',
+    '※ 音声合成キャラクターごとの利用規約（商用利用・クレジット表記方法など）を',
+    '   公開前に必ずご確認ください。',
+    '========================================',
+    '',
+  ].join('\n');
+}
+
+function sanitizeFileName(name: string): string {
+  return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'audiobook';
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  const bin = ffmpegPath ? ffmpegPath.replace(/app\.asar([/\\])/, 'app.asar.unpacked$1') : null;
+  if (!bin) {
+    return Promise.reject(new Error('同梱FFmpegバイナリが見つかりませんでした。'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { windowsHide: true });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (err) => reject(err));
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg が異常終了しました (code ${code}): ${stderr.slice(-500)}`));
+      }
+    });
+  });
+}
+
+function escapeConcatPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/'/g, "'\\''");
+}
+
+function computeCacheKey(parts: Array<string | number>): string {
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 32);
+}
+
+/**
+ * 1冊まるごとオーディオブック化＆.srt字幕・クレジット自動出力
+ */
+export async function exportAudiobook(
+  req: ExportAudiobookRequest,
+  cacheDir: string,
+  onProgress: (event: ExportProgressEvent) => void,
+  auth?: TtsServiceAuth,
+): Promise<ExportAudiobookResult> {
+  activeExportCancelled = false;
+  const { document: doc, voiceSettings, dictionary } = req;
+
+  if (!doc.lines.length) {
+    throw new Error('書き出す台本行がありません。');
+  }
+
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.mkdir(req.outputDir, { recursive: true });
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aozora-export-'));
+  const usedVoiceIds = new Set<string>();
+  let cachedHits = 0;
+
+  interface SynthesizedItem {
+    line: ScriptLine;
+    wavPath: string;
+    durationMs: number;
+    pauseAfterMs: number;
+    format: WavFormatInfo;
+  }
+
+  const synthesized: SynthesizedItem[] = [];
+
+  try {
+    // 1. 全行の音声合成（キャッシュ優先）
+    for (let i = 0; i < doc.lines.length; i++) {
+      if (activeExportCancelled) {
+        onProgress({
+          phase: 'cancelled',
+          current: i,
+          total: doc.lines.length,
+          cachedHits,
+          message: '書き出しをキャンセルしました（生成済みの行はキャッシュに保存されています）。',
+        });
+        return {
+          success: false,
+          cancelled: true,
+          outputDir: req.outputDir,
+          audioFiles: [],
+          totalDurationMs: 0,
+          cachedHits,
+        };
+      }
+
+      const line = doc.lines[i];
+      const charVoice = line.character ? voiceSettings.characterVoiceMap?.[line.character] : undefined;
+      const voiceId =
+        line.voiceIdOverride ??
+        charVoice ??
+        (line.type === 'dialogue' && voiceSettings.dialogueVoiceId
+          ? voiceSettings.dialogueVoiceId
+          : voiceSettings.voiceId);
+      usedVoiceIds.add(voiceId);
+
+      const useTranslation = req.speechSource === 'translation';
+      const translatedText = line.translations?.[req.translationLang]?.trim();
+      const baseReading =
+        useTranslation && translatedText
+          ? translatedText
+          : (line.customReadingText ?? line.readingText);
+      const textToSpeak = useTranslation ? baseReading : applyDictionary(baseReading, dictionary);
+
+      const hash = computeCacheKey([
+        voiceSettings.engine,
+        req.engineBaseUrl ?? '',
+        voiceId,
+        voiceSettings.speedScale,
+        voiceSettings.pitchScale,
+        voiceSettings.intonationScale,
+        voiceSettings.volumeScale,
+        voiceSettings.styleWeight,
+        textToSpeak,
+      ]);
+      const cachedWavPath = path.join(cacheDir, `${hash}.wav`);
+
+      let wavBuf: Buffer;
+      let hit = false;
+      try {
+        wavBuf = await fs.readFile(cachedWavPath);
+        hit = true;
+        cachedHits++;
+      } catch {
+        const res = await synthesizeSpeech(
+          {
+            engine: voiceSettings.engine,
+            baseUrl: req.engineBaseUrl,
+            text: textToSpeak,
+            voiceId,
+            speedScale: voiceSettings.speedScale,
+            pitchScale: voiceSettings.pitchScale,
+            intonationScale: voiceSettings.intonationScale,
+            volumeScale: voiceSettings.volumeScale,
+            styleWeight: voiceSettings.styleWeight,
+          },
+          auth,
+        );
+        wavBuf = Buffer.from(res.audioBase64, 'base64');
+        await fs.writeFile(cachedWavPath, wavBuf);
+      }
+
+      const wavFormat = parseWavHeader(wavBuf);
+      const pauseAfterMs =
+        i === doc.lines.length - 1
+          ? 500
+          : line.type === 'chapter'
+            ? voiceSettings.pauseChapterMs
+            : line.isParagraphEnd
+              ? voiceSettings.pauseParagraphMs
+              : voiceSettings.pauseSentenceMs;
+
+      synthesized.push({
+        line,
+        wavPath: cachedWavPath,
+        durationMs: wavFormat.durationMs,
+        pauseAfterMs,
+        format: wavFormat,
+      });
+
+      onProgress({
+        phase: 'synthesizing',
+        current: i + 1,
+        total: doc.lines.length,
+        cachedHits,
+        message: `${i + 1} / ${doc.lines.length} 行目を${hit ? 'キャッシュから再利用' : '音声合成'}しました`,
+      });
+    }
+
+    // 2. タイムライン計算（字幕 & チャプター用）＆無音WAV準備
+    const baseFormat = synthesized[0].format;
+    const silenceCache = new Map<number, string>();
+    const getSilenceFile = async (ms: number): Promise<string | null> => {
+      if (ms <= 0) return null;
+      const existing = silenceCache.get(ms);
+      if (existing) return existing;
+      const silencePath = path.join(tempDir, `silence-${ms}.wav`);
+      const buf = createSilenceWavBuffer(
+        ms,
+        baseFormat.sampleRate,
+        baseFormat.numChannels,
+        baseFormat.bitsPerSample,
+      );
+      await fs.writeFile(silencePath, buf);
+      silenceCache.set(ms, silencePath);
+      return silencePath;
+    };
+
+    const concatEntries: string[] = [];
+    const subtitleEntries: TimedSubtitleEntry[] = [];
+    const chapterRanges: Array<{ index: number; title: string; startMs: number; endMs: number }> = [];
+    const chapterConcatMap = new Map<number, { title: string; entries: string[] }>();
+
+    let cursorMs = 0;
+
+    for (const item of synthesized) {
+      const startMs = cursorMs;
+      const endMs = cursorMs + item.durationMs;
+
+      subtitleEntries.push({
+        index: item.line.index,
+        startMs,
+        endMs,
+        line: item.line,
+      });
+
+      // チャプター開始位置の記録
+      if (item.line.type === 'chapter') {
+        if (chapterRanges.length > 0) {
+          chapterRanges[chapterRanges.length - 1].endMs = startMs;
+        }
+        chapterRanges.push({
+          index: item.line.chapterIndex,
+          title: item.line.displayText,
+          startMs,
+          endMs,
+        });
+      }
+
+      const chKey = item.line.chapterIndex;
+      if (!chapterConcatMap.has(chKey)) {
+        const chTitle =
+          doc.chapters.find((c) => c.index === chKey)?.title ??
+          (chKey === 0 ? '導入' : `第${chKey}章`);
+        chapterConcatMap.set(chKey, { title: chTitle, entries: [] });
+      }
+
+      concatEntries.push(`file '${escapeConcatPath(item.wavPath)}'`);
+      chapterConcatMap.get(chKey)!.entries.push(`file '${escapeConcatPath(item.wavPath)}'`);
+
+      const silencePath = await getSilenceFile(item.pauseAfterMs);
+      if (silencePath) {
+        concatEntries.push(`file '${escapeConcatPath(silencePath)}'`);
+        chapterConcatMap.get(chKey)!.entries.push(`file '${escapeConcatPath(silencePath)}'`);
+      }
+
+      cursorMs = endMs + item.pauseAfterMs;
+    }
+
+    if (chapterRanges.length > 0) {
+      chapterRanges[chapterRanges.length - 1].endMs = cursorMs;
+    }
+
+    // 3. FFmpeg で結合＆エンコード
+    onProgress({
+      phase: 'merging',
+      current: doc.lines.length,
+      total: doc.lines.length,
+      cachedHits,
+      message: `FFmpeg で ${req.format.toUpperCase()} を書き出しています...`,
+    });
+
+    const safeBaseName = sanitizeFileName(`${doc.title}_${doc.author}`);
+    const audioFiles: string[] = [];
+
+    const concatListPath = path.join(tempDir, 'concat.txt');
+    await fs.writeFile(concatListPath, `${concatEntries.join('\n')}\n`, 'utf-8');
+
+    const mainOutputPath = path.join(req.outputDir, `${safeBaseName}.${req.format}`);
+    const audioFilterArgs = req.normalizeLoudness ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'] : [];
+
+    if (req.format === 'm4b') {
+      const metaPath = path.join(tempDir, 'ffmetadata.txt');
+      await fs.writeFile(
+        metaPath,
+        buildFfmetadataContent(doc.title, doc.author, chapterRanges),
+        'utf-8',
+      );
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        '-i',
+        metaPath,
+        '-map_metadata',
+        '1',
+        ...audioFilterArgs,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-f',
+        'mp4',
+        mainOutputPath,
+      ]);
+    } else {
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        ...audioFilterArgs,
+        '-metadata',
+        `title=${doc.title}`,
+        '-metadata',
+        `artist=${doc.author}`,
+        '-metadata',
+        `album=${doc.title}`,
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '192k',
+        mainOutputPath,
+      ]);
+    }
+    audioFiles.push(mainOutputPath);
+
+    // 章ごとの分割書き出し（任意オプション）
+    if (req.splitByChapter && chapterConcatMap.size > 1) {
+      const chaptersDir = path.join(req.outputDir, `${safeBaseName}_chapters`);
+      await fs.mkdir(chaptersDir, { recursive: true });
+      let chNum = 1;
+      for (const [, chData] of chapterConcatMap) {
+        const chListPath = path.join(tempDir, `chapter-${chNum}.txt`);
+        await fs.writeFile(chListPath, `${chData.entries.join('\n')}\n`, 'utf-8');
+        const chFileName = `${String(chNum).padStart(2, '0')}_${sanitizeFileName(chData.title)}.mp3`;
+        const chOutputPath = path.join(chaptersDir, chFileName);
+        await runFfmpeg([
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          chListPath,
+          ...audioFilterArgs,
+          '-metadata',
+          `title=${chData.title}`,
+          '-metadata',
+          `artist=${doc.author}`,
+          '-metadata',
+          `album=${doc.title}`,
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '192k',
+          chOutputPath,
+        ]);
+        audioFiles.push(chOutputPath);
+        chNum++;
+      }
+    }
+
+    // 4. .srt 字幕出力
+    let srtFile: string | undefined;
+    if (req.exportSrt) {
+      onProgress({
+        phase: 'subtitles',
+        current: doc.lines.length,
+        total: doc.lines.length,
+        cachedHits,
+        message: '同期字幕ファイル (.srt) を出力しています...',
+      });
+      const srtContent = buildSrtContent(subtitleEntries, {
+        includeSpeaker: req.srtIncludeSpeaker,
+        maxCharsPerLine: req.srtMaxCharsPerLine,
+        mode: req.srtMode,
+        translationLang: req.translationLang,
+      });
+      srtFile = path.join(req.outputDir, `${safeBaseName}.srt`);
+      await fs.writeFile(srtFile, `\uFEFF${srtContent}`, 'utf-8');
+    }
+
+    // 5. クレジット表記テキスト出力
+    let creditsFile: string | undefined;
+    if (req.exportCredits) {
+      const engineName = getEnginePreset(voiceSettings.engine).name;
+      const usedVoices = Array.from(usedVoiceIds).map((id) => req.voiceLabels[id] ?? id);
+      const creditsText = buildCreditsText({
+        title: doc.title,
+        author: doc.author,
+        sourceUrl: doc.sourceUrl,
+        engineName,
+        usedVoices,
+      });
+      creditsFile = path.join(req.outputDir, `${safeBaseName}_credits.txt`);
+      await fs.writeFile(creditsFile, creditsText, 'utf-8');
+    }
+
+    onProgress({
+      phase: 'done',
+      current: doc.lines.length,
+      total: doc.lines.length,
+      cachedHits,
+      message: 'オーディオブックの書き出しが完了しました！',
+    });
+
+    return {
+      success: true,
+      outputDir: req.outputDir,
+      audioFiles,
+      srtFile,
+      creditsFile,
+      totalDurationMs: cursorMs,
+      cachedHits,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}

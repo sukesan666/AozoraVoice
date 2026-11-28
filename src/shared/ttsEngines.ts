@@ -1,0 +1,117 @@
+export type TtsEngineId =
+  | 'voicevox'
+  | 'voicevox-nemo'
+  | 'sharevox'
+  | 'aivisspeech'
+  | 'coeiroink'
+  | 'style-bert-vits2'
+  | 'kokoro'
+  | 'edge-tts'
+  | 'openai-tts';
+
+export interface TtsEnginePreset {
+  id: TtsEngineId;
+  name: string;
+  shortName: string;
+  defaultUrl: string;
+  description: string;
+  guideHint: string;
+  supportsAivisHub?: boolean;
+  supportsStyleWeight?: boolean;
+  requiresOpenAiKey?: boolean;
+  isMultilingual?: boolean;
+}
+
+export const TTS_ENGINE_PRESETS: TtsEnginePreset[] = [
+  {
+    id: 'voicevox',
+    name: 'VOICEVOX',
+    shortName: 'VOICEVOX',
+    defaultUrl: 'http://127.0.0.1:50021',
+    description: 'ずんだもん・四国めたん等の定番日本語音声合成',
+    guideHint: 'VOICEVOXアプリを起動した状態で「再確認」を押してください（既定ポート: 50021）。',
+  },
+  {
+    id: 'voicevox-nemo',
+    name: 'VOICEVOX Nemo',
+    shortName: 'Nemo',
+    defaultUrl: 'http://127.0.0.1:50121',
+    description: 'ナレーション・朗読向けの落ち着いた高品質ボイス群',
+    guideHint: 'VOICEVOX Nemo エンジンを起動した状態で「再確認」を押してください（既定ポート: 50121）。',
+  },
+  {
+    id: 'aivisspeech',
+    name: 'AivisSpeech',
+    shortName: 'AivisSpeech',
+    defaultUrl: 'http://127.0.0.1:10101',
+    description: '感情表現豊かな次世代TTS。AivisHubの追加モデルに対応',
+    guideHint: 'AivisSpeechを起動した状態で「再確認」を押してください（既定ポート: 10101）。',
+    supportsAivisHub: true,
+  },
+  {
+    id: 'sharevox',
+    name: 'SHAREVOX',
+    shortName: 'SHAREVOX',
+    defaultUrl: 'http://127.0.0.1:50025',
+    description: '小春音アミ・白痴ー等の個性豊かなVOICEVOX互換エンジン',
+    guideHint: 'SHAREVOXを起動した状態で「再確認」を押してください（既定ポート: 50025）。',
+  },
+  {
+    id: 'coeiroink',
+    name: 'COEIROINK (v2)',
+    shortName: 'COEIROINK',
+    defaultUrl: 'http://127.0.0.1:50032',
+    description: 'つくよみちゃん・MYCOEIROINK等の豊富なコミュニティ音声',
+    guideHint: 'COEIROINK v2を起動した状態で「再確認」を押してください（既定ポート: 50032）。',
+  },
+  {
+    id: 'style-bert-vits2',
+    name: 'Style-Bert-VITS2',
+    shortName: 'SBV2',
+    defaultUrl: 'http://127.0.0.1:5000',
+    description: '自然な抑揚とスタイル制御が可能なローカルAI音声合成',
+    guideHint: 'server_fastapi.py を起動した状態で「再確認」を押してください（既定ポート: 5000）。',
+    supportsStyleWeight: true,
+  },
+  {
+    id: 'kokoro',
+    name: 'Kokoro TTS（海外OSS・多言語）',
+    shortName: 'Kokoro',
+    defaultUrl: 'http://127.0.0.1:8880/v1',
+    description: '超軽量・高品質な海外版VOICEVOX（Kokoro-FastAPI / Colab対応・英日中仏西伊葡）',
+    guideHint:
+      'Kokoro-FastAPI（既定: 8880番ポート）または Colab の trycloudflare URL を設定して「再確認」を押してください。',
+    isMultilingual: true,
+  },
+  {
+    id: 'edge-tts',
+    name: 'Edge TTS（無料・多言語対応）',
+    shortName: 'Edge TTS',
+    defaultUrl: 'https://speech.platform.bing.com',
+    description: 'APIキー不要・無料で英語・中国語・韓国語・仏語・西語・日本語の自然な音声を生成',
+    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。',
+    isMultilingual: true,
+  },
+  {
+    id: 'openai-tts',
+    name: 'OpenAI TTS（有料・多言語対応）',
+    shortName: 'OpenAI TTS',
+    defaultUrl: 'https://api.openai.com/v1',
+    description: '英語・中国語・韓国語・欧州語などの多言語版オーディオブック向けクラウド音声',
+    guideHint: '「AI・配役」タブで OpenAI APIキー を登録すると利用できます。',
+    requiresOpenAiKey: true,
+    isMultilingual: true,
+  },
+];
+
+export const DEFAULT_ENGINE_URLS: Record<TtsEngineId, string> = TTS_ENGINE_PRESETS.reduce(
+  (acc, item) => {
+    acc[item.id] = item.defaultUrl;
+    return acc;
+  },
+  {} as Record<TtsEngineId, string>,
+);
+
+export function getEnginePreset(engineId: TtsEngineId): TtsEnginePreset {
+  return TTS_ENGINE_PRESETS.find((e) => e.id === engineId) ?? TTS_ENGINE_PRESETS[0];
+}

@@ -1,0 +1,116 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  AiTaskProgressEvent,
+  AozoraApi,
+  AozoraBrowseAuthorsQuery,
+  AozoraBrowseWorksQuery,
+  AozoraDocument,
+  AozoraSearchQuery,
+  AozoraWorksByAuthorQuery,
+  ExportAudiobookRequest,
+  ExportBookRequest,
+  ExportProgressEvent,
+  SaveAiSettingsRequest,
+  SavedBookProject,
+  SynthesizeRequest,
+  TranslateDocumentRequest,
+  TtsEngineId,
+} from '../src/shared/types';
+
+const api: AozoraApi = {
+  loadFromUrl: (url: string) => ipcRenderer.invoke('aozora:loadUrl', url),
+  loadLocalFile: () => ipcRenderer.invoke('aozora:loadLocalFile'),
+  loadBuiltInDemo: () => ipcRenderer.invoke('aozora:loadDemo'),
+  getAozoraCatalogStatus: () => ipcRenderer.invoke('aozora:catalogStatus'),
+  syncAozoraCatalog: (forceRefresh?: boolean) =>
+    ipcRenderer.invoke('aozora:syncCatalog', forceRefresh),
+  searchAozoraCatalog: (query: AozoraSearchQuery) =>
+    ipcRenderer.invoke('aozora:searchCatalog', query),
+  browseAozoraAuthors: (query: AozoraBrowseAuthorsQuery) =>
+    ipcRenderer.invoke('aozora:browseAuthors', query),
+  getAozoraWorksByAuthor: (query: AozoraWorksByAuthorQuery) =>
+    ipcRenderer.invoke('aozora:worksByAuthor', query),
+  browseAozoraWorks: (query: AozoraBrowseWorksQuery) =>
+    ipcRenderer.invoke('aozora:browseWorks', query),
+  checkTtsEngine: (engine: TtsEngineId, baseUrl?: string) =>
+    ipcRenderer.invoke('tts:check', engine, baseUrl),
+  getTtsVoices: (engine: TtsEngineId, baseUrl?: string) =>
+    ipcRenderer.invoke('tts:voices', engine, baseUrl),
+  synthesizeSpeech: (req: SynthesizeRequest) => ipcRenderer.invoke('tts:synthesize', req),
+  installAivisHubModel: (input: string, baseUrl?: string) =>
+    ipcRenderer.invoke('aivis:installHubModel', input, baseUrl),
+  installAivisLocalModel: (baseUrl?: string) =>
+    ipcRenderer.invoke('aivis:installLocalModel', baseUrl),
+  getAiSettings: () => ipcRenderer.invoke('ai:getSettings'),
+  saveAiSettings: (req: SaveAiSettingsRequest) => ipcRenderer.invoke('ai:saveSettings', req),
+  checkLocalAi: (baseUrl?: string, apiKeyOverride?: string) =>
+    ipcRenderer.invoke('ai:checkLocal', baseUrl, apiKeyOverride),
+  runAutoCast: (doc: AozoraDocument) => ipcRenderer.invoke('ai:autoCast', doc),
+  runTranslateDocument: (req: TranslateDocumentRequest) => ipcRenderer.invoke('ai:translate', req),
+  cancelAiTask: () => ipcRenderer.invoke('ai:cancel'),
+  onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, data: AiTaskProgressEvent) => {
+      listener(data);
+    };
+    ipcRenderer.on('ai:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('ai:progress', handler);
+    };
+  },
+  selectOutputDirectory: () => ipcRenderer.invoke('export:selectDir'),
+  exportAudiobook: (req: ExportAudiobookRequest) => ipcRenderer.invoke('export:start', req),
+  exportBook: (req: ExportBookRequest) => ipcRenderer.invoke('export:book', req),
+  cancelExportAudiobook: () => ipcRenderer.invoke('export:cancel'),
+  onExportProgress: (listener: (event: ExportProgressEvent) => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, data: ExportProgressEvent) => {
+      listener(data);
+    };
+    ipcRenderer.on('export:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('export:progress', handler);
+    };
+  },
+  openFolderInExplorer: (folderPath: string) => ipcRenderer.invoke('app:openFolder', folderPath),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('app:openExternal', url),
+  listLibraryBooks: () => ipcRenderer.invoke('library:list'),
+  saveLibraryBook: (project: SavedBookProject) => ipcRenderer.invoke('library:save', project),
+  loadLibraryBook: (id: string) => ipcRenderer.invoke('library:load', id),
+  deleteLibraryBook: (id: string) => ipcRenderer.invoke('library:delete', id),
+  analyzeMorphemesBatch: (texts: string[]) => ipcRenderer.invoke('morpheme:analyzeBatch', texts),
+  setUnsavedState: (hasUnsaved: boolean, title?: string) =>
+    ipcRenderer.send('app:unsavedState', { hasUnsaved, title }),
+  onRequestSaveBeforeClose: (listener: () => Promise<void> | void) => {
+    const handler = () => {
+      void listener();
+    };
+    ipcRenderer.on('app:requestSaveBeforeClose', handler);
+    return () => {
+      ipcRenderer.removeListener('app:requestSaveBeforeClose', handler);
+    };
+  },
+  notifySaveBeforeCloseDone: (success: boolean) =>
+    ipcRenderer.send('app:saveBeforeCloseDone', success),
+  setUiLocale: (locale) => ipcRenderer.send('app:setUiLocale', locale),
+  setShowSamplesMenu: (show: boolean) => ipcRenderer.send('app:setShowSamples', show),
+  onToggleShowSamples: (listener: (show: boolean) => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, show: boolean) => {
+      listener(Boolean(show));
+    };
+    ipcRenderer.on('app:toggleShowSamples', handler);
+    return () => {
+      ipcRenderer.removeListener('app:toggleShowSamples', handler);
+    };
+  },
+  setThemeMenu: (theme) => ipcRenderer.send('app:setTheme', theme),
+  onChangeTheme: (listener) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, theme: 'default' | 'black' | 'pink') => {
+      listener(theme);
+    };
+    ipcRenderer.on('app:changeTheme', handler);
+    return () => {
+      ipcRenderer.removeListener('app:changeTheme', handler);
+    };
+  },
+};
+
+contextBridge.exposeInMainWorld('aozoraApi', api);

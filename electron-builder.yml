@@ -1,0 +1,62 @@
+appId: com.aozoravoice.app
+productName: AozoraVoice
+copyright: Copyright © 2026 AozoraVoice Contributors
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - build/icon.png
+  - package.json
+
+asar: true
+asarUnpack:
+  - node_modules/ffmpeg-static/**
+  - node_modules/kuromoji/dict/**
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AozoraVoice
+
+portable:
+  artifactName: ${productName}-${version}-Portable-win-${arch}.${ext}
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.books
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+linux:
+  icon: build/icon.png
+  category: AudioVideo;Education
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

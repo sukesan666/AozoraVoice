@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', system-ui, -apple-system, sans-serif;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.5);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.65);
+}
+
+/* 形態素解析ルビ（Fun Japanese 風 ローマ字ルビ / ふりがなルビ） */
+.aozora-ruby-line {
+  line-height: 2.35;
+}
+
+.aozora-ruby-line ruby {
+  ruby-position: over;
+  ruby-align: center;
+  margin-inline: 0.08em;
+}
+
+.aozora-ruby-romaji rt {
+  font-family: 'Segoe UI', 'Inter', system-ui, sans-serif;
+  font-size: 0.62em;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgb(165 180 252); /* indigo-300 */
+  user-select: text;
+}
+
+.aozora-ruby-furigana rt {
+  font-size: 0.58em;
+  color: rgb(125 211 252); /* sky-300 */
+  user-select: text;
+}
+
+/* 文庫本風 縦書き読書モード */
+.aozora-vertical-reader {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  line-height: 2.15;
+  letter-spacing: 0.06em;
+}
+
+.aozora-vertical-reader ruby rt {
+  font-size: 0.52em;
+  color: rgb(125 211 252);
+}
+
+/* ============================================================
+   テーマカラー（デフォルト / 黒基調 / ピンク基調）
+   Tailwind v4 のカラー変数を上書きし、アプリ全体で高コントラストを維持
+   ============================================================ */
+
+/* 黒基調（オニキスブラック：純黒背景＋くっきり白文字＋クールブルーアクセント） */
+html[data-theme='black'] {
+  --color-slate-950: #000000;
+  --color-slate-900: #0b0b0e;
+  --color-slate-800: #1a1a20;
+  --color-slate-700: #2e2e38;
+  --color-slate-600: #4b4b59;
+  --color-slate-500: #8e8e9e;
+  --color-slate-400: #b8b8c6;
+  --color-slate-300: #dcdce4;
+  --color-slate-200: #f0f0f5;
+  --color-slate-100: #ffffff;
+
+  --color-indigo-950: #0d1629;
+  --color-indigo-600: #2563eb;
+  --color-indigo-500: #3b82f6;
+  --color-indigo-400: #60a5fa;
+  --color-indigo-300: #93c5fd;
+  --color-indigo-200: #bfdbfe;
+  --color-indigo-100: #dbeafe;
+}
+
+html[data-theme='black'] ::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.8);
+}
+
+html[data-theme='black'] ::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 158, 0.45);
+}
+
+/* ピンク基調（ローズダーク：深みのあるローズブラック背景＋純白寄りの桜白文字＋ローズピンクアクセント） */
+html[data-theme='pink'] {
+  --color-slate-950: #160a12;
+  --color-slate-900: #22101c;
+  --color-slate-800: #3a1d30;
+  --color-slate-700: #572d48;
+  --color-slate-600: #7c4567;
+  --color-slate-500: #c28fb0;
+  --color-slate-400: #e0b8d1;
+  --color-slate-300: #f4d9ea;
+  --color-slate-200: #fceaf5;
+  --color-slate-100: #fff7fc;
+
+  --color-indigo-950: #4c0d2e;
+  --color-indigo-600: #db2777;
+  --color-indigo-500: #ec4899;
+  --color-indigo-400: #f472b6;
+  --color-indigo-300: #f9a8d4;
+  --color-indigo-200: #fbcfe8;
+  --color-indigo-100: #fce7f3;
+
+  --color-sky-950: #2d1226;
+  --color-sky-600: #c026d3;
+  --color-sky-500: #d946ef;
+  --color-sky-400: #f0abfc;
+  --color-sky-300: #f5d0fe;
+  --color-sky-200: #fae8ff;
+  --color-sky-100: #fdf4ff;
+}
+
+html[data-theme='pink'] ::-webkit-scrollbar-track {
+  background: rgba(22, 10, 18, 0.75);
+}
+
+html[data-theme='pink'] ::-webkit-scrollbar-thumb {
+  background: rgba(244, 114, 182, 0.45);
+}
+
+html[data-theme='pink'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(244, 114, 182, 0.7);
+}

@@ -1,0 +1,822 @@
+import type {
+  AiTaskProgressEvent,
+  AozoraDocument,
+  AutoCastResult,
+  CastCharacter,
+  LocalAiCheckResult,
+  TranslateDocumentRequest,
+  TranslateDocumentResult,
+} from '../../src/shared/types';
+import type { ResolvedAiSecrets } from './settingsStore';
+
+const LANG_NAMES: Record<string, string> = {
+  en: 'English',
+  zh: 'Simplified Chinese (简体中文)',
+  ko: 'Korean (한국어)',
+  fr: 'French (Français)',
+  es: 'Spanish (Español)',
+  de: 'German (Deutsch)',
+  it: 'Italian (Italiano)',
+  pt: 'Portuguese (Português)',
+};
+
+const DEEPL_LANG_CODES: Record<string, string> = {
+  en: 'EN-US',
+  zh: 'ZH-HANS',
+  ko: 'KO',
+  fr: 'FR',
+  es: 'ES',
+  de: 'DE',
+  it: 'IT',
+  pt: 'PT-BR',
+};
+
+let activeAiCancelled = false;
+
+export function cancelActiveAiTask() {
+  activeAiCancelled = true;
+}
+
+const RETRYABLE_HTTP_STATUS = new Set([429, 500, 502, 503, 504, 524]);
+
+async function sleepCancelable(ms: number): Promise<void> {
+  const step = 200;
+  let remaining = ms;
+  while (remaining > 0) {
+    if (activeAiCancelled) return;
+    await new Promise((r) => setTimeout(r, Math.min(step, remaining)));
+    remaining -= step;
+  }
+}
+
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  onRetry?: (attempt: number, maxRetries: number, delayMs: number, reason: string) => void;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * 503/429など一時エラー時に指数バックオフで自動リトライするfetchラッパー
+ */
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  options: RetryOptions = {},
+): Promise<Response> {
+  const maxRetries = options.maxRetries ?? 4;
+  const baseDelayMs = options.baseDelayMs ?? 2000;
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (activeAiCancelled) {
+      throw new Error('ユーザーにより処理が中断されました。');
+    }
+
+    try {
+      const res = await fetchFn(url, init);
+      if (res.ok || !RETRYABLE_HTTP_STATUS.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+
+      // Retry-After ヘッダがあれば尊重、なければ指数バックオフ (2s, 4s, 8s, 16s)
+      const retryAfterHeader = res.headers.get('retry-after');
+      const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+      const delayMs =
+        !Number.isNaN(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 30000)
+          : baseDelayMs * 2 ** attempt;
+
+      const reason =
+        res.status === 503
+          ? 'サーバー混雑 (HTTP 503)'
+          : res.status === 429
+            ? 'レート制限 (HTTP 429)'
+            : res.status === 524
+              ? 'モデル読込・推論タイムアウト (HTTP 524)'
+              : `一時エラー (HTTP ${res.status})`;
+
+      options.onRetry?.(attempt + 1, maxRetries, delayMs, reason);
+      await sleepCancelable(delayMs);
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries || activeAiCancelled) {
+        throw err;
+      }
+      const delayMs = baseDelayMs * 2 ** attempt;
+      options.onRetry?.(attempt + 1, maxRetries, delayMs, 'ネットワーク一時エラー');
+      await sleepCancelable(delayMs);
+    }
+  }
+
+  throw lastError ?? new Error('APIリクエストに失敗しました。');
+}
+
+/**
+ * LLM応答からJSONブロックを安全に抽出してパースする
+ */
+export function extractJsonFromText<T>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    // 最初の { または [ から最後の } または ] までを切り出して再試行
+    const objStart = candidate.indexOf('{');
+    const objEnd = candidate.lastIndexOf('}');
+    if (objStart !== -1 && objEnd > objStart) {
+      return JSON.parse(candidate.slice(objStart, objEnd + 1)) as T;
+    }
+    throw new Error('AIからのJSON応答の解析に失敗しました。');
+  }
+}
+
+async function callGeminiJson(
+  apiKey: string,
+  model: string,
+  systemInstruction: string,
+  userPrompt: string,
+  onRetry?: RetryOptions['onRetry'],
+): Promise<string> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const res = await fetchWithRetry(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 8192,
+          responseMimeType: 'application/json',
+        },
+      }),
+    },
+    { onRetry },
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini API エラー (HTTP ${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) {
+    throw new Error('Gemini API から空の応答が返されました。');
+  }
+  return text;
+}
+
+async function callOpenAiJson(
+  apiKey: string,
+  model: string,
+  systemInstruction: string,
+  userPrompt: string,
+  onRetry?: RetryOptions['onRetry'],
+): Promise<string> {
+  const res = await fetchWithRetry(
+    'https://api.openai.com/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    },
+    { onRetry },
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`OpenAI API エラー (HTTP ${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const text = data.choices?.[0]?.message?.content;
+  if (!text) {
+    throw new Error('OpenAI API から空の応答が返されました。');
+  }
+  return text;
+}
+
+/**
+ * ローカル/Colab OpenAI互換URLを正規化する（末尾スラッシュ除去・/v1補完）
+ */
+export function normalizeLocalAiUrls(rawUrl: string): { v1Base: string; rootBase: string } {
+  const cleaned = (rawUrl || 'http://127.0.0.1:11434/v1').trim().replace(/\/+$/, '');
+  if (/\/v1$/i.test(cleaned)) {
+    return { v1Base: cleaned, rootBase: cleaned.replace(/\/v1$/i, '') };
+  }
+  return { v1Base: `${cleaned}/v1`, rootBase: cleaned };
+}
+
+function buildLocalAiHeaders(apiKey?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'ngrok-skip-browser-warning': 'true',
+  };
+  if (apiKey?.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+  return headers;
+}
+
+/**
+ * ローカル/Colab AIサーバーへの接続確認＆モデル一覧の自動取得
+ */
+export async function checkLocalAiServer(
+  rawUrl: string,
+  apiKey?: string,
+): Promise<LocalAiCheckResult> {
+  const { v1Base, rootBase } = normalizeLocalAiUrls(rawUrl);
+  const headers = buildLocalAiHeaders(apiKey);
+
+  // 1) OpenAI互換 GET /v1/models
+  try {
+    const res = await fetch(`${v1Base}/models`, { headers });
+    if (res.ok) {
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = (json.data ?? [])
+        .map((m) => m.id?.trim() ?? '')
+        .filter((id) => id.length > 0);
+      return { connected: true, baseUrl: v1Base, models };
+    }
+  } catch {
+    // 次のフォールバックを試す
+  }
+
+  // 2) Ollama ネイティブ GET /api/tags
+  try {
+    const res = await fetch(`${rootBase}/api/tags`, { headers });
+    if (res.ok) {
+      const json = (await res.json()) as { models?: Array<{ name?: string }> };
+      const models = (json.models ?? [])
+        .map((m) => m.name?.trim() ?? '')
+        .filter((name) => name.length > 0);
+      return { connected: true, baseUrl: v1Base, models };
+    }
+    return {
+      connected: false,
+      baseUrl: v1Base,
+      models: [],
+      error: `HTTP ${res.status}: サーバーからの応答が異常です`,
+    };
+  } catch (err) {
+    return {
+      connected: false,
+      baseUrl: v1Base,
+      models: [],
+      error: `接続できませんでした (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+}
+
+/**
+ * OpenAI互換 SSE ストリームから delta.content を結合して取り出す（Cloudflare 524 回避用）
+ */
+export async function readOpenAiSseStream(res: Response): Promise<string> {
+  if (!res.body) {
+    const fallback = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return fallback.choices?.[0]?.message?.content ?? '';
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let content = '';
+
+  while (true) {
+    if (activeAiCancelled) {
+      await reader.cancel().catch(() => {});
+      throw new Error('ユーザーにより処理が中断されました。');
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) continue;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(dataStr) as {
+          choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+        };
+        const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
+        if (delta) content += delta;
+      } catch {
+        // 不完全な行は無視
+      }
+    }
+  }
+
+  return content;
+}
+
+async function callLocalOpenAiJson(
+  rawBaseUrl: string,
+  model: string,
+  apiKey: string | undefined,
+  systemInstruction: string,
+  userPrompt: string,
+  onRetry?: RetryOptions['onRetry'],
+): Promise<string> {
+  const { v1Base } = normalizeLocalAiUrls(rawBaseUrl);
+  const endpoint = `${v1Base}/chat/completions`;
+  const headers = buildLocalAiHeaders(apiKey);
+
+  let targetModel = model.trim();
+  if (!targetModel) {
+    const check = await checkLocalAiServer(v1Base, apiKey);
+    if (!check.connected || check.models.length === 0) {
+      throw new Error(
+        'ローカル/Colab AI のモデル名が未設定です。「AI配役」タブで接続確認してモデルを選択してください。',
+      );
+    }
+    targetModel = check.models[0];
+  }
+
+  const sendReq = async (useJsonFormat: boolean) => {
+    const body: Record<string, unknown> = {
+      model: targetModel,
+      temperature: 0.2,
+      stream: true, // Cloudflare Tunnel の 100秒タイムアウト(HTTP 524)を防止
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+    if (useJsonFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+    return fetchWithRetry(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      { onRetry, maxRetries: 3, baseDelayMs: 3000 },
+    );
+  };
+
+  let res = await sendReq(true);
+  if (res.status === 400 || res.status === 422) {
+    res = await sendReq(false);
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`ローカル/Colab AI エラー (HTTP ${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const contentType = res.headers.get('content-type') ?? '';
+  let text: string;
+  if (contentType.includes('text/event-stream')) {
+    text = await readOpenAiSseStream(res);
+  } else {
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    text = data.choices?.[0]?.message?.content ?? '';
+  }
+
+  if (!text.trim()) {
+    throw new Error('ローカル/Colab AI から空の応答が返されました。');
+  }
+  return text;
+}
+
+async function callLlmJson(
+  secrets: ResolvedAiSecrets,
+  systemInstruction: string,
+  userPrompt: string,
+  onRetry?: RetryOptions['onRetry'],
+): Promise<string> {
+  if (secrets.llmProvider === 'local') {
+    return callLocalOpenAiJson(
+      secrets.localBaseUrl,
+      secrets.localModel,
+      secrets.localApiKey,
+      systemInstruction,
+      userPrompt,
+      onRetry,
+    );
+  }
+
+  if (secrets.llmProvider === 'openai') {
+    if (!secrets.openaiApiKey) {
+      throw new Error('OpenAI APIキーが設定されていません。「AI配役」タブで登録してください。');
+    }
+    return callOpenAiJson(
+      secrets.openaiApiKey,
+      secrets.openaiModel,
+      systemInstruction,
+      userPrompt,
+      onRetry,
+    );
+  }
+
+  if (!secrets.geminiApiKey) {
+    throw new Error('Gemini APIキーが設定されていません。「AI配役」タブで登録してください。');
+  }
+  return callGeminiJson(
+    secrets.geminiApiKey,
+    secrets.geminiModel,
+    systemInstruction,
+    userPrompt,
+    onRetry,
+  );
+}
+
+// ============================================================
+// Phase 3: AI自動キャスティング（登場人物の話者推定）
+// ============================================================
+
+interface CastChunkResponse {
+  characters?: Array<{
+    name: string;
+    gender?: 'male' | 'female' | 'unknown';
+    description?: string;
+  }>;
+  assignments?: Array<{
+    index: number;
+    character: string;
+  }>;
+}
+
+export async function runAutoCast(
+  doc: AozoraDocument,
+  secrets: ResolvedAiSecrets,
+  onProgress: (ev: AiTaskProgressEvent) => void,
+): Promise<AutoCastResult> {
+  activeAiCancelled = false;
+
+  const dialogueIndices = doc.lines.filter((l) => l.type === 'dialogue').map((l) => l.index);
+  if (dialogueIndices.length === 0) {
+    return {
+      characters: [{ name: 'ナレーター', gender: 'unknown', lineCount: doc.lines.length }],
+      assignments: {},
+    };
+  }
+
+  const CHUNK_SIZE = secrets.llmProvider === 'local' ? 20 : 45;
+  const knownCharacters = new Map<string, CastCharacter>();
+  const assignments: Record<number, string> = {};
+
+  const systemPrompt = [
+    'あなたは日本語文学の朗読ディレクターです。',
+    '与えられた小説の台本（行番号・種別・本文）を読み、typeが"dialogue"（セリフ）の各行について誰が話しているかを正確に推定してください。',
+    '必ず以下のJSON形式のみで返答してください:',
+    '{"characters":[{"name":"メロス","gender":"male","description":"主人公の牧人"}],"assignments":[{"index":3,"character":"メロス"}]}',
+    'ルール:',
+    '- 登場人物名は作品全体で表記を統一すること（例: 既知リストにある名前を優先使用）',
+    '- 地の文（narration）や見出し（chapter）はassignmentsに含めないこと',
+    '- 話者が特定できないモブは「群衆」「若い衆」「老人」など自然な役名にすること',
+  ].join('\n');
+
+  for (let start = 0; start < doc.lines.length; start += CHUNK_SIZE) {
+    if (activeAiCancelled) {
+      return {
+        characters: Array.from(knownCharacters.values()),
+        assignments,
+        cancelled: true,
+      };
+    }
+
+    const end = Math.min(start + CHUNK_SIZE, doc.lines.length);
+    const chunkLines = doc.lines.slice(start, end);
+    const hasDialogue = chunkLines.some((l) => l.type === 'dialogue');
+    if (!hasDialogue) continue;
+
+    // 文脈のために直前5行を参考として添付
+    const contextLines = doc.lines.slice(Math.max(0, start - 5), start);
+    const knownList = Array.from(knownCharacters.keys());
+
+    onProgress({
+      task: 'cast',
+      current: start,
+      total: doc.lines.length,
+      message: `${start + 1}〜${end} 行目の登場人物を推定しています...`,
+    });
+
+    const userPrompt = JSON.stringify(
+      {
+        title: doc.title,
+        author: doc.author,
+        knownCharacters: knownList,
+        previousContext: contextLines.map((l) => ({
+          index: l.index,
+          type: l.type,
+          text: l.displayText,
+        })),
+        linesToAnalyze: chunkLines.map((l) => ({
+          index: l.index,
+          type: l.type,
+          text: l.displayText,
+        })),
+      },
+      null,
+      2,
+    );
+
+    const raw = await callLlmJson(secrets, systemPrompt, userPrompt, (attempt, max, delayMs, reason) => {
+      onProgress({
+        task: 'cast',
+        current: start,
+        total: doc.lines.length,
+        message: `${reason}のため ${Math.round(delayMs / 1000)}秒後に再試行します (${attempt}/${max})...`,
+      });
+    });
+    const parsed = extractJsonFromText<CastChunkResponse>(raw);
+
+    for (const ch of parsed.characters ?? []) {
+      const name = ch.name?.trim();
+      if (!name || name === 'ナレーター') continue;
+      if (!knownCharacters.has(name)) {
+        knownCharacters.set(name, {
+          name,
+          gender: ch.gender === 'male' || ch.gender === 'female' ? ch.gender : 'unknown',
+          description: ch.description,
+          lineCount: 0,
+        });
+      }
+    }
+
+    for (const a of parsed.assignments ?? []) {
+      if (typeof a.index !== 'number' || !a.character?.trim()) continue;
+      const line = doc.lines[a.index];
+      if (!line || line.type !== 'dialogue') continue;
+      const charName = a.character.trim();
+      assignments[a.index] = charName;
+      if (!knownCharacters.has(charName)) {
+        knownCharacters.set(charName, { name: charName, gender: 'unknown', lineCount: 0 });
+      }
+    }
+  }
+
+  // セリフ行数を集計
+  for (const idxStr of Object.keys(assignments)) {
+    const name = assignments[Number(idxStr)];
+    const entry = knownCharacters.get(name);
+    if (entry) entry.lineCount += 1;
+  }
+
+  const sortedChars = Array.from(knownCharacters.values()).sort((a, b) => b.lineCount - a.lineCount);
+
+  onProgress({
+    task: 'cast',
+    current: doc.lines.length,
+    total: doc.lines.length,
+    message: `自動キャスティング完了（${sortedChars.length}人の登場人物を検出）`,
+  });
+
+  return {
+    characters: sortedChars,
+    assignments,
+  };
+}
+
+// ============================================================
+// Phase 4: 高精度一括翻訳（Gemini / OpenAI / DeepL）
+// ============================================================
+
+async function translateBatchWithDeepL(
+  apiKey: string,
+  texts: string[],
+  targetLang: string,
+  onRetry?: RetryOptions['onRetry'],
+): Promise<string[]> {
+  const isFree = apiKey.trim().endsWith(':fx');
+  const endpoint = isFree
+    ? 'https://api-free.deepl.com/v2/translate'
+    : 'https://api.deepl.com/v2/translate';
+  const deeplTarget = DEEPL_LANG_CODES[targetLang] ?? targetLang.toUpperCase();
+
+  const res = await fetchWithRetry(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `DeepL-Auth-Key ${apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        text: texts,
+        source_lang: 'JA',
+        target_lang: deeplTarget,
+      }),
+    },
+    { onRetry },
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`DeepL API エラー (HTTP ${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as { translations?: Array<{ text: string }> };
+  return (data.translations ?? []).map((t) => t.text);
+}
+
+interface TranslateChunkResponse {
+  translations?: Array<{
+    index: number;
+    text: string;
+  }>;
+}
+
+export async function runTranslateDocument(
+  req: TranslateDocumentRequest,
+  secrets: ResolvedAiSecrets,
+  onProgress: (ev: AiTaskProgressEvent) => void,
+): Promise<TranslateDocumentResult> {
+  activeAiCancelled = false;
+  const { document: doc, targetLang, onlyMissing = true } = req;
+
+  const targetLines = doc.lines.filter(
+    (l) => !onlyMissing || !l.translations?.[targetLang]?.trim(),
+  );
+  if (targetLines.length === 0) {
+    return { translations: {}, targetLang, translatedCount: 0 };
+  }
+
+  const translations: Record<number, string> = {};
+  const isDeepL = secrets.translationProvider === 'deepl';
+  const isLocal = secrets.translationProvider === 'local';
+  // JSON途切れ・レート制限を避けるためLLMは15行ずつ安全に処理（ローカルAIはクールダウン不要）
+  const CHUNK_SIZE = isDeepL ? 35 : isLocal ? 12 : 15;
+  const CHUNK_COOLDOWN_MS = isLocal ? 0 : isDeepL ? 300 : 1200;
+  const langDisplay = LANG_NAMES[targetLang] ?? targetLang;
+
+  const llmSecrets: ResolvedAiSecrets = {
+    ...secrets,
+    llmProvider:
+      secrets.translationProvider === 'local'
+        ? 'local'
+        : secrets.translationProvider === 'openai'
+          ? 'openai'
+          : 'gemini',
+  };
+
+  const systemPrompt = [
+    `あなたはプロの文芸翻訳家です。日本の古典・近代小説を自然で美しい ${langDisplay} に翻訳してください。`,
+    '朗読（オーディオブック）して聴き心地がよく、登場人物の口調や時代感が伝わる表現を選んでください。',
+    '必ず以下のJSON形式のみで返答してください:',
+    '{"translations":[{"index":0,"text":"Translated sentence."}]}',
+    'ルール:',
+    '- 渡された全ての行のindexに対して1対1で翻訳を返すこと',
+    '- 日本語の原文や解説は含めず、翻訳文のみをtextに入れること',
+  ].join('\n');
+
+  const translateLlmChunkWithSplit = async (
+    chunk: typeof targetLines,
+    notifyRetry: RetryOptions['onRetry'],
+  ): Promise<void> => {
+    const userPrompt = JSON.stringify(
+      {
+        title: doc.title,
+        author: doc.author,
+        targetLanguage: langDisplay,
+        lines: chunk.map((l) => ({
+          index: l.index,
+          type: l.type,
+          character: l.character,
+          text: l.displayText,
+        })),
+      },
+      null,
+      2,
+    );
+
+    const raw = await callLlmJson(llmSecrets, systemPrompt, userPrompt, notifyRetry);
+    try {
+      const parsed = extractJsonFromText<TranslateChunkResponse>(raw);
+      let added = 0;
+      for (const item of parsed.translations ?? []) {
+        if (typeof item.index === 'number' && item.text?.trim()) {
+          translations[item.index] = item.text.trim();
+          added++;
+        }
+      }
+      if (added === 0 && chunk.length > 1) {
+        throw new Error('翻訳結果が空でした');
+      }
+    } catch (parseErr) {
+      // JSONパース失敗・空応答時はチャンクを半分に割って自動復旧を試みる
+      if (chunk.length > 1 && !activeAiCancelled) {
+        const mid = Math.ceil(chunk.length / 2);
+        await translateLlmChunkWithSplit(chunk.slice(0, mid), notifyRetry);
+        if (!activeAiCancelled) {
+          await translateLlmChunkWithSplit(chunk.slice(mid), notifyRetry);
+        }
+        return;
+      }
+      throw parseErr;
+    }
+  };
+
+  for (let i = 0; i < targetLines.length; i += CHUNK_SIZE) {
+    if (activeAiCancelled) {
+      return {
+        translations,
+        targetLang,
+        translatedCount: Object.keys(translations).length,
+        cancelled: true,
+      };
+    }
+
+    const chunk = targetLines.slice(i, i + CHUNK_SIZE);
+    onProgress({
+      task: 'translate',
+      current: i,
+      total: targetLines.length,
+      message: `${i + 1}〜${Math.min(i + CHUNK_SIZE, targetLines.length)} / ${targetLines.length} 行目を翻訳しています...`,
+    });
+
+    const notifyRetry: RetryOptions['onRetry'] = (attempt, max, delayMs, reason) => {
+      onProgress({
+        task: 'translate',
+        current: i,
+        total: targetLines.length,
+        message: `${reason}のため ${Math.round(delayMs / 1000)}秒後に再試行します (${attempt}/${max})...`,
+      });
+    };
+
+    try {
+      if (isDeepL) {
+        if (!secrets.deeplApiKey) {
+          throw new Error('DeepL APIキーが設定されていません。「AI・配役」タブで登録してください。');
+        }
+        const out = await translateBatchWithDeepL(
+          secrets.deeplApiKey,
+          chunk.map((l) => l.displayText),
+          targetLang,
+          notifyRetry,
+        );
+        chunk.forEach((line, idx) => {
+          if (out[idx]) translations[line.index] = out[idx];
+        });
+      } else {
+        await translateLlmChunkWithSplit(chunk, notifyRetry);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const doneCount = Object.keys(translations).length;
+      if (doneCount > 0) {
+        // 途中まで翻訳できた分は失わずに返し、次回「未翻訳を翻訳」で続きから再開できるようにする
+        return {
+          translations,
+          targetLang,
+          translatedCount: doneCount,
+          partialError: errMsg,
+        };
+      }
+      throw err;
+    }
+
+    // 次のチャンクへ進む前に軽いクールダウンを挟み、レート制限・混雑エラーを予防
+    if (i + CHUNK_SIZE < targetLines.length && !activeAiCancelled) {
+      await sleepCancelable(CHUNK_COOLDOWN_MS);
+    }
+  }
+
+  onProgress({
+    task: 'translate',
+    current: targetLines.length,
+    total: targetLines.length,
+    message: `翻訳が完了しました（${Object.keys(translations).length} 行）`,
+  });
+
+  return {
+    translations,
+    targetLang,
+    translatedCount: Object.keys(translations).length,
+  };
+}

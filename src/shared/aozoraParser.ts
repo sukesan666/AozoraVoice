@@ -1,0 +1,405 @@
+import * as cheerio from 'cheerio';
+import type { AozoraDocument, ChapterInfo, DictionaryEntry, ScriptLine } from './types';
+
+interface ParsedPair {
+  displayText: string;
+  readingText: string;
+}
+
+/**
+ * 青空文庫のルビ・注記付きプレーンテキスト1行から
+ * 「表示用テキスト（漢字）」と「読み上げ用テキスト（ルビ展開済み）」を生成する
+ */
+export function parseAozoraInlineText(raw: string): ParsedPair {
+  // 注記 ［＃...］ を除去
+  const withoutNotes = raw.replace(/［＃[^］]*］/g, '');
+
+  // 表示用：｜と《ルビ》を除去して元の表記を残す
+  const displayText = withoutNotes
+    .replace(/｜/g, '')
+    .replace(/《[^》]*》/g, '')
+    .replace(/\u3000+/g, ' ')
+    .trim();
+
+  // 読み上げ用：
+  // 1) ｜親文字《ルビ》 -> ルビ
+  // 2) 漢字連続《ルビ》 -> ルビ
+  let reading = withoutNotes.replace(/｜([^｜《》\r\n]+)《([^》]+)》/g, '$2');
+  reading = reading.replace(/([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇〆]+)《([^》]+)》/g, '$2');
+  // 万一残った ｜ や 《...》 を除去
+  reading = reading
+    .replace(/｜/g, '')
+    .replace(/《[^》]*》/g, '')
+    .replace(/\u3000+/g, ' ')
+    .trim();
+
+  return { displayText, readingText: reading };
+}
+
+/**
+ * 読み辞書を適用する（長い表記を優先して置換）
+ */
+export function applyDictionary(text: string, entries: DictionaryEntry[]): string {
+  if (!entries.length) return text;
+  const sorted = [...entries]
+    .filter((e) => e.surface.trim().length > 0 && e.reading.trim().length > 0)
+    .sort((a, b) => b.surface.length - a.surface.length);
+
+  let result = text;
+  for (const entry of sorted) {
+    result = result.split(entry.surface).join(entry.reading);
+  }
+  return result;
+}
+
+/**
+ * 1段落のテキストを「地の文」と「セリフ」に分けつつ、自然な長さの文単位に分割する
+ */
+function splitParagraphToSegments(
+  displayParagraph: string,
+  readingParagraph: string,
+): Array<{ type: 'narration' | 'dialogue'; displayText: string; readingText: string }> {
+  const displayChunks = splitIntoRawChunks(displayParagraph);
+  const readingChunks = splitIntoRawChunks(readingParagraph);
+
+  // 分割数が一致すれば1対1で対応付け（通常は句読点とかぎ括弧が一致するため一致する）
+  if (displayChunks.length === readingChunks.length) {
+    return displayChunks
+      .map((chunk, i) => ({
+        type: chunk.type,
+        displayText: chunk.text.trim(),
+        readingText: readingChunks[i].text.trim(),
+      }))
+      .filter((item) => item.displayText.length > 0);
+  }
+
+  // 万一ルビに句点や括弧が含まれてズレた場合は安全に段落全体でフォールバック
+  const trimmedDisplay = displayParagraph.trim();
+  const isDialogue =
+    (trimmedDisplay.startsWith('「') && trimmedDisplay.endsWith('」')) ||
+    (trimmedDisplay.startsWith('『') && trimmedDisplay.endsWith('』'));
+
+  return trimmedDisplay
+    ? [
+        {
+          type: isDialogue ? 'dialogue' : 'narration',
+          displayText: trimmedDisplay,
+          readingText: readingParagraph.trim(),
+        },
+      ]
+    : [];
+}
+
+function splitIntoRawChunks(
+  text: string,
+): Array<{ type: 'narration' | 'dialogue'; text: string }> {
+  const results: Array<{ type: 'narration' | 'dialogue'; text: string }> = [];
+  let buf = '';
+  let inQuote = false;
+  let quoteCloseChar = '';
+
+  const flush = (type: 'narration' | 'dialogue') => {
+    const trimmed = buf.trim();
+    if (trimmed) {
+      results.push({ type, text: trimmed });
+    }
+    buf = '';
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (!inQuote && (ch === '「' || ch === '『')) {
+      flush('narration');
+      inQuote = true;
+      quoteCloseChar = ch === '「' ? '」' : '』';
+      buf += ch;
+      continue;
+    }
+
+    if (inQuote && ch === quoteCloseChar) {
+      buf += ch;
+      inQuote = false;
+      quoteCloseChar = '';
+      flush('dialogue');
+      continue;
+    }
+
+    buf += ch;
+
+    // 地の文では句点・感嘆符・疑問符で文を区切る（閉じ括弧の直前でない場合）
+    if (!inQuote && (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?')) {
+      const next = text[i + 1];
+      if (next !== '」' && next !== '』' && next !== '）' && next !== ')') {
+        flush('narration');
+      }
+    }
+  }
+
+  flush(inQuote ? 'dialogue' : 'narration');
+  return results;
+}
+
+/**
+ * 青空文庫プレーンテキスト形式をパースして AozoraDocument を生成する
+ */
+export function parseAozoraPlainText(
+  rawText: string,
+  meta?: { title?: string; author?: string; sourceUrl?: string; sourceType?: AozoraDocument['sourceType'] },
+): AozoraDocument {
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rawLines = normalized.split('\n');
+
+  let title = meta?.title ?? '';
+  let author = meta?.author ?? '';
+  let bodyStart = 0;
+
+  // 先頭のタイトル・著者および注記説明ブロック（----- で囲まれた箇所）を検出
+  const separatorIndices: number[] = [];
+  for (let i = 0; i < Math.min(rawLines.length, 40); i++) {
+    if (/^-{10,}$/.test(rawLines[i].trim())) {
+      separatorIndices.push(i);
+    }
+  }
+
+  if (separatorIndices.length >= 2) {
+    const headerLines = rawLines
+      .slice(0, separatorIndices[0])
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!title && headerLines[0]) title = headerLines[0];
+    if (!author && headerLines[1]) author = headerLines[1];
+    bodyStart = separatorIndices[1] + 1;
+  } else {
+    // 区切り線がない場合でも、冒頭の非空行をメタ情報として参考にする（ローカルtxt向け）
+    if (!title) title = '無題のテキスト';
+  }
+
+  // フッタ（底本：以降）を奥付情報として保持しつつ本文から除外
+  let bodyEnd = rawLines.length;
+  for (let i = bodyStart; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (trimmed.startsWith('底本：') || trimmed.startsWith('入力：') || trimmed.startsWith('校正：')) {
+      bodyEnd = i;
+      break;
+    }
+  }
+  const colophonText =
+    bodyEnd < rawLines.length
+      ? rawLines
+          .slice(bodyEnd)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join('\n')
+      : undefined;
+
+  const lines: ScriptLine[] = [];
+  const chapters: ChapterInfo[] = [];
+  let currentChapterIndex = 0;
+
+  for (let i = bodyStart; i < bodyEnd; i++) {
+    const rawLine = rawLines[i];
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw) continue;
+
+    // 見出し注記がある場合はチャプターとして扱う
+    const isHeading = /［＃[^］]*(見出し|中見出し|大見出し|小見出し)[^］]*］/.test(trimmedRaw);
+    const { displayText, readingText } = parseAozoraInlineText(trimmedRaw);
+    if (!displayText) continue;
+
+    if (isHeading) {
+      currentChapterIndex = chapters.length + 1;
+      chapters.push({
+        index: currentChapterIndex,
+        title: displayText,
+        startLineIndex: lines.length,
+      });
+      lines.push({
+        id: `line-${lines.length}`,
+        index: lines.length,
+        type: 'chapter',
+        chapterIndex: currentChapterIndex,
+        character: 'ナレーター',
+        displayText,
+        readingText,
+        isParagraphEnd: true,
+      });
+      continue;
+    }
+
+    const segments = splitParagraphToSegments(displayText, readingText);
+    segments.forEach((seg, segIdx) => {
+      lines.push({
+        id: `line-${lines.length}`,
+        index: lines.length,
+        type: seg.type,
+        chapterIndex: currentChapterIndex,
+        character: seg.type === 'dialogue' ? 'セリフ' : 'ナレーター',
+        displayText: seg.displayText,
+        readingText: seg.readingText,
+        isParagraphEnd: segIdx === segments.length - 1,
+      });
+    });
+  }
+
+  return {
+    id: `doc-${Date.now()}`,
+    title: title || '無題の作品',
+    author: author || '著者不明',
+    sourceUrl: meta?.sourceUrl,
+    sourceType: meta?.sourceType ?? 'local-file',
+    colophon: colophonText,
+    lines,
+    chapters,
+  };
+}
+
+/**
+ * 青空文庫XHTML（files/*.html）をパースして AozoraDocument を生成する
+ */
+export function parseAozoraXhtml(
+  html: string,
+  meta?: { sourceUrl?: string; sourceType?: AozoraDocument['sourceType'] },
+): AozoraDocument {
+  const $ = cheerio.load(html);
+
+  const title =
+    $('h1.title').first().text().trim() ||
+    $('title').first().text().trim() ||
+    '無題の作品';
+  const author = $('h2.author').first().text().trim() || '著者不明';
+
+  const bibInfo = $('.bibliographical_information').first().text().trim();
+  const notationInfo = $('.notation_notes').first().text().trim();
+  const colophon = [bibInfo, notationInfo].filter(Boolean).join('\n\n') || undefined;
+
+  const mainText = $('div.main_text').first();
+  if (!mainText.length) {
+    // 万一 main_text がない場合はプレーンテキストとしてフォールバック
+    return parseAozoraPlainText($('body').text(), {
+      title,
+      author,
+      sourceUrl: meta?.sourceUrl,
+      sourceType: meta?.sourceType ?? 'aozora-url',
+    });
+  }
+
+  // 不要な注記要素を除去
+  mainText.find('.notes, .jisage_notes').remove();
+
+  // <br> を改行マーカーに変換し、見出し要素にもマーカーを付与
+  const paragraphs: Array<{ isHeading: boolean; display: string; reading: string }> = [];
+
+  // ruby要素を展開するためのヘルパー
+  const extractPairFromHtmlFragment = (fragmentHtml: string): ParsedPair => {
+    const $frag = cheerio.load(`<div id="root">${fragmentHtml}</div>`);
+    const $rootDisplay = $frag('#root').clone();
+    $rootDisplay.find('rt, rp').remove();
+    const displayText = $rootDisplay
+      .text()
+      .replace(/［＃[^］]*］/g, '')
+      .replace(/\u3000+/g, ' ')
+      .trim();
+
+    const $rootReading = $frag('#root').clone();
+    $rootReading.find('ruby').each((_, el) => {
+      const $ruby = $frag(el);
+      const rtText = $ruby.find('rt').text().trim();
+      if (rtText) {
+        $ruby.replaceWith(rtText);
+      } else {
+        $ruby.find('rp').remove();
+        $ruby.replaceWith($ruby.text());
+      }
+    });
+    const readingText = $rootReading
+      .text()
+      .replace(/［＃[^］]*］/g, '')
+      .replace(/\u3000+/g, ' ')
+      .trim();
+
+    return { displayText, readingText };
+  };
+
+  // main_text のHTMLを <br> や見出しタグ単位で分割して処理
+  // 見出しタグを特殊トークンで囲む
+  mainText.find('h3, h4, h5, .o-midashi, .naka-midashi, .ko-midashi').each((_, el) => {
+    const $el = $(el);
+    $el.replaceWith(`\n__HEADING_START__${$el.html() ?? ''}__HEADING_END__\n`);
+  });
+
+  // ブロック要素・<br> を改行に変換
+  const rawHtml = (mainText.html() ?? '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div)>/gi, '\n');
+
+  for (const chunk of rawHtml.split('\n')) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+
+    const headingMatch = trimmed.match(/^__HEADING_START__(.*)__HEADING_END__$/);
+    if (headingMatch) {
+      const pair = extractPairFromHtmlFragment(headingMatch[1]);
+      if (pair.displayText) {
+        paragraphs.push({ isHeading: true, display: pair.displayText, reading: pair.readingText });
+      }
+      continue;
+    }
+
+    const pair = extractPairFromHtmlFragment(trimmed);
+    if (pair.displayText) {
+      paragraphs.push({ isHeading: false, display: pair.displayText, reading: pair.readingText });
+    }
+  }
+
+  const lines: ScriptLine[] = [];
+  const chapters: ChapterInfo[] = [];
+  let currentChapterIndex = 0;
+
+  for (const p of paragraphs) {
+    if (p.isHeading) {
+      currentChapterIndex = chapters.length + 1;
+      chapters.push({
+        index: currentChapterIndex,
+        title: p.display,
+        startLineIndex: lines.length,
+      });
+      lines.push({
+        id: `line-${lines.length}`,
+        index: lines.length,
+        type: 'chapter',
+        chapterIndex: currentChapterIndex,
+        character: 'ナレーター',
+        displayText: p.display,
+        readingText: p.reading,
+        isParagraphEnd: true,
+      });
+      continue;
+    }
+
+    const segments = splitParagraphToSegments(p.display, p.reading);
+    segments.forEach((seg, segIdx) => {
+      lines.push({
+        id: `line-${lines.length}`,
+        index: lines.length,
+        type: seg.type,
+        chapterIndex: currentChapterIndex,
+        character: seg.type === 'dialogue' ? 'セリフ' : 'ナレーター',
+        displayText: seg.displayText,
+        readingText: seg.readingText,
+        isParagraphEnd: segIdx === segments.length - 1,
+      });
+    });
+  }
+
+  return {
+    id: `doc-${Date.now()}`,
+    title,
+    author,
+    sourceUrl: meta?.sourceUrl,
+    sourceType: meta?.sourceType ?? 'aozora-url',
+    colophon,
+    lines,
+    chapters,
+  };
+}
