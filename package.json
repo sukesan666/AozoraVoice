@@ -2,7 +2,11 @@
   "name": "aozora-voice",
   "version": "1.0.0",
   "description": "Aozora Bunko Audiobook & Literary Translation Studio",
-  "author": "AozoraVoice Contributors",
+  "homepage": "https://github.com/sukesan666/AozoraVoice",
+  "author": {
+    "name": "AozoraVoice Contributors",
+    "email": "noreply@users.noreply.github.com"
+  },
   "license": "MIT",
   "main": "dist-electron/main.js",
   "scripts": {

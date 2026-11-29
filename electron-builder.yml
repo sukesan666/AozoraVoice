@@ -53,6 +53,8 @@ mac:
 linux:
   icon: build/icon.png
   category: AudioVideo;Education
+  maintainer: AozoraVoice Contributors <noreply@users.noreply.github.com>
+  vendor: AozoraVoice Contributors
   target:
     - target: AppImage
       arch:

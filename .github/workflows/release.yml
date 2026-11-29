@@ -41,9 +41,7 @@ jobs:
         run: npm run test && npm run typecheck
 
       - name: Build application package
-        run: ${{ matrix.cmd }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ${{ matrix.cmd }} -- --publish never
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
