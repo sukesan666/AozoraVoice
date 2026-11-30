@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, X } from 'lucide-react';
 import { applyDictionary } from '@shared/aozoraParser';
+import { MENU_MESSAGES } from '@shared/locales';
 import { DEFAULT_ENGINE_URLS, getEnginePreset, type TtsEngineId } from '@shared/ttsEngines';
 import type {
   AiSettingsPublic,
   AiTaskProgressEvent,
   AozoraDocument,
+  AppUpdateInfo,
   CastCharacter,
   DictionaryEntry,
   DisplaySettings,
@@ -23,8 +25,38 @@ import { HelpModal } from './components/HelpModal';
 import { ScriptEditor } from './components/ScriptEditor';
 import { Sidebar } from './components/Sidebar';
 import { UnsavedConfirmModal } from './components/UnsavedConfirmModal';
+import { useI18n, type MessageKey } from './i18n';
+
+type NoticePayload =
+  | string
+  | { key: MessageKey; params?: Record<string, string | number> }
+  | null;
 
 const DISPLAY_SETTINGS_KEY = 'aozora-voice:display-settings';
+const BOOKMARKS_STORAGE_KEY = 'aozora-voice:bookmarks';
+
+function loadBookmarkForDoc(docId: string): number | null {
+  try {
+    const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, number>;
+    const val = map[docId];
+    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveBookmarkForDoc(docId: string, lineIndex: number) {
+  try {
+    const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    map[docId] = lineIndex;
+    localStorage.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // 無視
+  }
+}
 
 const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
   fontPreset: 'serif',
@@ -88,6 +120,7 @@ function base64ToBlobUrl(base64: string, mimeType: string): string {
 }
 
 export default function App() {
+  const { locale, t } = useI18n();
   const [engineUrls, setEngineUrls] = useState<Record<TtsEngineId, string>>({
     ...DEFAULT_ENGINE_URLS,
   });
@@ -103,14 +136,21 @@ export default function App() {
 
   const [document, setDocument] = useState<AozoraDocument | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<NoticePayload>(null);
+  const [infoMessage, setInfoMessage] = useState<NoticePayload>(null);
+
+  const renderNotice = (payload: NoticePayload): string | null => {
+    if (!payload) return null;
+    if (typeof payload === 'string') return payload;
+    return t(payload.key, payload.params);
+  };
 
   const [dictionary, setDictionary] = useState<DictionaryEntry[]>([]);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(loadDisplaySettings);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [speechSource, setSpeechSource] = useState<'original' | 'translation'>('original');
 
   // Phase 3 & 4: AI設定・配役・翻訳
@@ -129,6 +169,8 @@ export default function App() {
   const [synthesizingIndex, setSynthesizingIndex] = useState<number | null>(null);
   const [isContinuousPlaying, setIsContinuousPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [repeatSingleLine, setRepeatSingleLine] = useState(false);
+  const [bookmarkIndex, setBookmarkIndex] = useState<number | null>(null);
 
   // 再生制御用 Ref
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -138,6 +180,15 @@ export default function App() {
   const pausedNextIndexRef = useRef<number | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const MAX_AUDIO_CACHE_SIZE = 150;
+  const repeatSingleLineRef = useRef(repeatSingleLine);
+  const playingIndexRef = useRef<number | null>(playingIndex);
+  const bookmarkIndexRef = useRef<number | null>(bookmarkIndex);
+  const isContinuousPlayingRef = useRef(isContinuousPlaying);
+
+  repeatSingleLineRef.current = repeatSingleLine;
+  playingIndexRef.current = playingIndex;
+  bookmarkIndexRef.current = bookmarkIndex;
+  isContinuousPlayingRef.current = isContinuousPlaying;
 
   const clearAudioCache = useCallback(() => {
     audioCacheRef.current.forEach((blobUrl) => URL.revokeObjectURL(blobUrl));
@@ -205,9 +256,15 @@ export default function App() {
         return next;
       });
     });
+    const offUpdate = window.aozoraApi?.onUpdateAvailable?.((info) => {
+      if (info.hasUpdate) {
+        setUpdateInfo(info);
+      }
+    });
     return () => {
       offSamples?.();
       offTheme?.();
+      offUpdate?.();
     };
   }, []);
 
@@ -280,15 +337,16 @@ export default function App() {
         engine: settings.engine,
         voiceId: settings.voiceId,
         dialogueVoiceId: settings.dialogueVoiceId,
+        lastLineIndex: playingIndexRef.current ?? bookmarkIndexRef.current ?? undefined,
       };
       await window.aozoraApi.saveLibraryBook(project);
       setHasUnsavedChanges(false);
       await refreshLibrary();
-      setInfoMessage(`「${doc.title}」をマイライブラリに保存しました。`);
+      setInfoMessage({ key: 'notice.savedLibrary', params: { title: doc.title } });
       return true;
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'マイライブラリへの保存に失敗しました。',
+        err instanceof Error ? err.message : { key: 'notice.saveFailed' },
       );
       return false;
     } finally {
@@ -335,6 +393,8 @@ export default function App() {
           window.aozoraApi.listLibraryBooks(),
         ]);
         setDocument(demo);
+        const demoBm = loadBookmarkForDoc(demo.id);
+        setBookmarkIndex(demoBm !== null && demoBm < demo.lines.length ? demoBm : null);
         setAiSettings(ai);
         setLibraryBooks(libs);
         setHasUnsavedChanges(false);
@@ -482,8 +542,10 @@ export default function App() {
 
         setSynthesizingIndex(null);
         setPlayingIndex(index);
+        setBookmarkIndex(index);
+        saveBookmarkForDoc(doc.id, index);
 
-        if (continuous && index + 1 < doc.lines.length) {
+        if (continuous && !repeatSingleLineRef.current && index + 1 < doc.lines.length) {
           void getOrSynthesizeAudioUrl(doc.lines[index + 1]).catch(() => {});
         }
 
@@ -492,6 +554,19 @@ export default function App() {
 
         audio.onended = () => {
           if (sessionId !== playSessionRef.current) return;
+          // 1行リピートモード（シャドーイング練習）
+          if (repeatSingleLineRef.current) {
+            const repeatDelay = Math.max(400, voiceSettingsRef.current.pauseSentenceMs);
+            pendingNextIndexRef.current = index;
+            pauseTimerRef.current = window.setTimeout(() => {
+              pauseTimerRef.current = null;
+              pendingNextIndexRef.current = null;
+              if (sessionId !== playSessionRef.current) return;
+              void playLineCore(index, continuous, sessionId);
+            }, repeatDelay);
+            return;
+          }
+
           if (!continuous) {
             setPlayingIndex(null);
             return;
@@ -516,7 +591,7 @@ export default function App() {
 
         audio.onerror = () => {
           if (sessionId !== playSessionRef.current) return;
-          setErrorMessage('音声の再生中にエラーが発生しました。');
+          setErrorMessage({ key: 'notice.audioPlayError' });
           stopPlayback();
         };
 
@@ -525,7 +600,7 @@ export default function App() {
         if (sessionId !== playSessionRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
         const engineName = getEnginePreset(voiceSettingsRef.current.engine).name;
-        setErrorMessage(`音声合成エラー (${engineName}): ${msg}`);
+        setErrorMessage({ key: 'notice.ttsError', params: { engine: engineName, error: msg } });
         stopPlayback();
       }
     },
@@ -585,18 +660,70 @@ export default function App() {
     }
   }, [playLineCore]);
 
+  // 再生・シャドーイング用キーボードショートカット（Space / ↑ / ↓ / R）
+  useEffect(() => {
+    const onPlaybackKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const doc = documentRef.current;
+      if (!doc || doc.lines.length === 0) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (isContinuousPlayingRef.current || playingIndexRef.current !== null) {
+          handleTogglePause();
+        } else {
+          handleStartContinuous(bookmarkIndexRef.current ?? 0);
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        const cur = playingIndexRef.current ?? bookmarkIndexRef.current ?? 0;
+        const prevIdx = Math.max(0, cur - 1);
+        if (isContinuousPlayingRef.current) {
+          handleStartContinuous(prevIdx);
+        } else {
+          handlePlaySingleLine(prevIdx);
+        }
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const cur = playingIndexRef.current ?? bookmarkIndexRef.current ?? -1;
+        const nextIdx = Math.min(doc.lines.length - 1, cur + 1);
+        if (isContinuousPlayingRef.current) {
+          handleStartContinuous(nextIdx);
+        } else {
+          handlePlaySingleLine(nextIdx);
+        }
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        const cur = playingIndexRef.current ?? bookmarkIndexRef.current ?? 0;
+        handlePlaySingleLine(cur);
+      }
+    };
+    window.addEventListener('keydown', onPlaybackKeyDown);
+    return () => window.removeEventListener('keydown', onPlaybackKeyDown);
+  }, [handlePlaySingleLine, handleStartContinuous, handleTogglePause]);
+
   // Phase 3 & 4 ハンドラ
   const handleSaveAiSettings = async (req: SaveAiSettingsRequest) => {
     setErrorMessage(null);
     try {
       const updated = await window.aozoraApi.saveAiSettings(req);
       setAiSettings(updated);
-      setInfoMessage('AI・APIキー設定を暗号化して保存しました。');
+      setInfoMessage({ key: 'notice.savedAiSettings' });
       if (voiceSettingsRef.current.engine === 'openai-tts') {
         await refreshEngine('openai-tts', engineUrlsRef.current['openai-tts']);
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'AI設定の保存に失敗しました。');
+      setErrorMessage(err instanceof Error ? err.message : { key: 'notice.saveFailed' });
     }
   };
 
@@ -632,11 +759,11 @@ export default function App() {
       setHasUnsavedChanges(true);
       setInfoMessage(
         res.cancelled
-          ? '自動キャスティングを中断しました（推定済みの行のみ反映しました）。'
-          : `自動キャスティング完了：${res.characters.length}人の登場人物を検出しました。`,
+          ? { key: 'notice.castCancelled' }
+          : { key: 'notice.castDone', params: { count: res.characters.length } },
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : '自動キャスティングに失敗しました。');
+      setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
     } finally {
       setAiRunning(false);
       setAiProgress(null);
@@ -677,7 +804,7 @@ export default function App() {
     });
     setVoiceSettings((prev) => ({ ...prev, characterVoiceMap: nextMap }));
     setHasUnsavedChanges(true);
-    setInfoMessage(`${characters.length}人の登場人物に声を自動割り当てしました。`);
+    setInfoMessage({ key: 'notice.autoAssigned', params: { count: characters.length } });
   };
 
   const handleRunTranslate = async (onlyMissing: boolean) => {
@@ -732,18 +859,22 @@ export default function App() {
       }
 
       if (res.partialError) {
-        setErrorMessage(
-          `${res.translatedCount}行まで翻訳して反映しました（途中で一時エラー: ${res.partialError}）。少し待ってから「未翻訳を翻訳」を押すと続きから再開できます。`,
-        );
+        setErrorMessage({
+          key: 'notice.translatePartialError',
+          params: { count: res.translatedCount, error: res.partialError },
+        });
       } else {
         setInfoMessage(
           res.cancelled
-            ? `翻訳を中断しました（${res.translatedCount}行まで保存しました）。`
-            : `翻訳が完了しました（${res.translatedCount}行を ${targetLang.toUpperCase()} に翻訳）。`,
+            ? { key: 'notice.translateCancelled', params: { count: res.translatedCount } }
+            : {
+                key: 'notice.translateDone',
+                params: { count: res.translatedCount, lang: targetLang.toUpperCase() },
+              },
         );
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : '一括翻訳に失敗しました。');
+      setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
     } finally {
       setAiRunning(false);
       setAiProgress(null);
@@ -798,6 +929,8 @@ export default function App() {
   const resetForNewDocument = (doc: AozoraDocument, markUnsaved = false) => {
     clearAudioCache();
     setDocument(doc);
+    const savedBm = loadBookmarkForDoc(doc.id);
+    setBookmarkIndex(savedBm !== null && savedBm < doc.lines.length ? savedBm : null);
     setCharacters([]);
     setDictionary([]);
     setVoiceSettings((prev) => ({ ...prev, characterVoiceMap: {} }));
@@ -870,6 +1003,13 @@ export default function App() {
         const project = await window.aozoraApi.loadLibraryBook(id);
         clearAudioCache();
         setDocument(project.document);
+        const rawBm =
+          typeof project.lastLineIndex === 'number'
+            ? project.lastLineIndex
+            : loadBookmarkForDoc(project.document.id);
+        setBookmarkIndex(
+          rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
+        );
         setCharacters(project.characters ?? []);
         setDictionary(project.dictionary ?? []);
         setVoiceSettings((prev) => ({
@@ -880,14 +1020,15 @@ export default function App() {
           characterVoiceMap: project.characterVoiceMap ?? {},
         }));
         setHasUnsavedChanges(false);
-        setInfoMessage(`マイライブラリから「${project.document.title}」を開きました。`);
+        setInfoMessage({
+          key: 'notice.openedLibrary',
+          params: { title: project.document.title },
+        });
         if (project.engine && project.engine !== voiceSettingsRef.current.engine) {
           void refreshEngine(project.engine, engineUrlsRef.current[project.engine]);
         }
       } catch (err) {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'マイライブラリからの読み込みに失敗しました。',
-        );
+        setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
       } finally {
         setLoadingDoc(false);
       }
@@ -896,15 +1037,19 @@ export default function App() {
 
   const handleDeleteLibraryBook = async (id: string) => {
     const target = libraryBooks.find((b) => b.id === id);
-    if (!window.confirm(`「${target?.title ?? 'この作品'}」をマイライブラリから削除しますか？`)) {
+    if (
+      !window.confirm(
+        t('notice.confirmDeleteLibrary', { title: target?.title ?? 'this book' }),
+      )
+    ) {
       return;
     }
     try {
       await window.aozoraApi.deleteLibraryBook(id);
       await refreshLibrary();
-      setInfoMessage('マイライブラリから削除しました。');
+      setInfoMessage({ key: 'notice.deletedLibrary' });
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : '削除に失敗しました。');
+      setErrorMessage(err instanceof Error ? err.message : { key: 'notice.deleteFailed' });
     }
   };
 
@@ -971,7 +1116,7 @@ export default function App() {
         <div className="flex items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-950/70 px-4 py-2 text-xs text-rose-200">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>{errorMessage}</span>
+            <span>{renderNotice(errorMessage)}</span>
           </div>
           <button
             type="button"
@@ -983,11 +1128,38 @@ export default function App() {
         </div>
       )}
 
+      {updateInfo && (
+        <div className="flex items-center justify-between gap-3 border-b border-indigo-500/40 bg-indigo-950/80 px-4 py-2 text-xs text-indigo-100">
+          <div className="flex items-center gap-2">
+            <Download className="h-4 w-4 shrink-0 text-indigo-400" />
+            <span>
+              {(MENU_MESSAGES[locale] ?? MENU_MESSAGES.ja).updateAvailableMsg
+                .replace('{latest}', updateInfo.latestVersion)
+                .replace('{current}', updateInfo.currentVersion)}
+            </span>
+            <button
+              type="button"
+              onClick={() => void window.aozoraApi.openExternalUrl(updateInfo.releaseUrl)}
+              className="ml-2 rounded-md bg-indigo-600 px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500"
+            >
+              {(MENU_MESSAGES[locale] ?? MENU_MESSAGES.ja).updateOpenDownload}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUpdateInfo(null)}
+            className="rounded p-0.5 text-indigo-300 hover:bg-indigo-900"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {infoMessage && (
         <div className="flex items-center justify-between gap-3 border-b border-emerald-500/30 bg-emerald-950/70 px-4 py-2 text-xs text-emerald-200">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-            <span>{infoMessage}</span>
+            <span>{renderNotice(infoMessage)}</span>
           </div>
           <button
             type="button"
@@ -1000,49 +1172,51 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar
-          engineUrls={engineUrls}
-          onEngineUrlChange={handleEngineUrlChange}
-          engineStatus={engineStatus}
-          voices={voices}
-          onRefreshEngine={() => void refreshEngine()}
-          checkingEngine={checkingEngine}
-          voiceSettings={voiceSettings}
-          onVoiceSettingsChange={setVoiceSettings}
-          onSelectEngine={handleSelectEngine}
-          dictionary={dictionary}
-          onAddDictionary={handleAddDictionary}
-          onRemoveDictionary={handleRemoveDictionary}
-          onLoadUrl={handleLoadUrl}
-          onLoadLocalFile={handleLoadLocalFile}
-          onLoadDemo={handleLoadDemo}
-          loadingDoc={loadingDoc}
-          onInstallAivisHubModel={handleInstallAivisHubModel}
-          onInstallAivisLocalModel={handleInstallAivisLocalModel}
-          installingAivisModel={installingAivisModel}
-          onOpenExternalUrl={(url) => void window.aozoraApi.openExternalUrl(url)}
-          aiSettings={aiSettings}
-          onSaveAiSettings={handleSaveAiSettings}
-          characters={characters}
-          onAssignCharacterVoice={handleAssignCharacterVoice}
-          onAutoAssignVoices={handleAutoAssignVoices}
-          onRunAutoCast={handleRunAutoCast}
-          translationLang={displaySettings.translationLang}
-          onTranslationLangChange={(lang) =>
-            handleDisplaySettingsChange({ ...displaySettings, translationLang: lang })
-          }
-          onRunTranslate={handleRunTranslate}
-          aiRunning={aiRunning}
-          aiProgress={aiProgress}
-          onCancelAiTask={handleCancelAiTask}
-          hasDocument={document !== null}
-          libraryBooks={libraryBooks}
-          currentDocumentId={document?.id}
-          onOpenLibraryBook={handleOpenLibraryBook}
-          onDeleteLibraryBook={(id) => void handleDeleteLibraryBook(id)}
-          onOpenAozoraBrowser={() => setBrowserModalOpen(true)}
-          showSamples={displaySettings.showSamples ?? true}
-        />
+        {!displaySettings.sidebarCollapsed && (
+          <Sidebar
+            engineUrls={engineUrls}
+            onEngineUrlChange={handleEngineUrlChange}
+            engineStatus={engineStatus}
+            voices={voices}
+            onRefreshEngine={() => void refreshEngine()}
+            checkingEngine={checkingEngine}
+            voiceSettings={voiceSettings}
+            onVoiceSettingsChange={setVoiceSettings}
+            onSelectEngine={handleSelectEngine}
+            dictionary={dictionary}
+            onAddDictionary={handleAddDictionary}
+            onRemoveDictionary={handleRemoveDictionary}
+            onLoadUrl={handleLoadUrl}
+            onLoadLocalFile={handleLoadLocalFile}
+            onLoadDemo={handleLoadDemo}
+            loadingDoc={loadingDoc}
+            onInstallAivisHubModel={handleInstallAivisHubModel}
+            onInstallAivisLocalModel={handleInstallAivisLocalModel}
+            installingAivisModel={installingAivisModel}
+            onOpenExternalUrl={(url) => void window.aozoraApi.openExternalUrl(url)}
+            aiSettings={aiSettings}
+            onSaveAiSettings={handleSaveAiSettings}
+            characters={characters}
+            onAssignCharacterVoice={handleAssignCharacterVoice}
+            onAutoAssignVoices={handleAutoAssignVoices}
+            onRunAutoCast={handleRunAutoCast}
+            translationLang={displaySettings.translationLang}
+            onTranslationLangChange={(lang) =>
+              handleDisplaySettingsChange({ ...displaySettings, translationLang: lang })
+            }
+            onRunTranslate={handleRunTranslate}
+            aiRunning={aiRunning}
+            aiProgress={aiProgress}
+            onCancelAiTask={handleCancelAiTask}
+            hasDocument={document !== null}
+            libraryBooks={libraryBooks}
+            currentDocumentId={document?.id}
+            onOpenLibraryBook={handleOpenLibraryBook}
+            onDeleteLibraryBook={(id) => void handleDeleteLibraryBook(id)}
+            onOpenAozoraBrowser={() => setBrowserModalOpen(true)}
+            showSamples={displaySettings.showSamples ?? true}
+          />
+        )}
 
         <ScriptEditor
           document={document}
@@ -1053,9 +1227,12 @@ export default function App() {
           speechSource={speechSource}
           onSpeechSourceChange={setSpeechSource}
           playingIndex={playingIndex}
+          bookmarkIndex={bookmarkIndex}
           synthesizingIndex={synthesizingIndex}
           isContinuousPlaying={isContinuousPlaying}
           isPaused={isPaused}
+          repeatSingleLine={repeatSingleLine}
+          onToggleRepeatSingleLine={() => setRepeatSingleLine((prev) => !prev)}
           onPlaySingleLine={handlePlaySingleLine}
           onStartContinuous={handleStartContinuous}
           onTogglePause={handleTogglePause}
@@ -1116,6 +1293,7 @@ export default function App() {
           voices={voices}
           dictionary={dictionary}
           translationLang={displaySettings.translationLang}
+          displaySettings={displaySettings}
         />
       )}
     </div>

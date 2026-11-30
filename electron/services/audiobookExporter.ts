@@ -186,9 +186,17 @@ export function buildSrtContent(
     maxCharsPerLine: number;
     mode: SubtitleMode;
     translationLang: string;
+    applyFont?: boolean;
+    bodyFontName?: string;
+    translationFontName?: string;
   },
 ): string {
   const blocks: string[] = [];
+  const wrapFont = (text: string, fontName?: string) => {
+    if (!options.applyFont || !fontName) return text;
+    const safeFace = fontName.replace(/["<>]/g, '').trim();
+    return safeFace ? `<font face="${safeFace}">${text}</font>` : text;
+  };
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
@@ -203,14 +211,24 @@ export function buildSrtContent(
     let body = '';
     if (options.mode === 'translation') {
       const text = translated || original;
-      body = wrapSubtitleText(`${speakerPrefix}${text}`, options.maxCharsPerLine);
+      const wrapped = wrapSubtitleText(`${speakerPrefix}${text}`, options.maxCharsPerLine);
+      body = wrapFont(wrapped, translated ? options.translationFontName : options.bodyFontName);
     } else if (options.mode === 'bilingual') {
-      const origLine = wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine);
+      const origLine = wrapFont(
+        wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine),
+        options.bodyFontName,
+      );
       body = translated
-        ? `${origLine}\n${wrapSubtitleText(translated, options.maxCharsPerLine)}`
+        ? `${origLine}\n${wrapFont(
+            wrapSubtitleText(translated, options.maxCharsPerLine),
+            options.translationFontName ?? options.bodyFontName,
+          )}`
         : origLine;
     } else {
-      body = wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine);
+      body = wrapFont(
+        wrapSubtitleText(`${speakerPrefix}${original}`, options.maxCharsPerLine),
+        options.bodyFontName,
+      );
     }
 
     blocks.push(
@@ -657,6 +675,9 @@ export async function exportAudiobook(
         maxCharsPerLine: req.srtMaxCharsPerLine,
         mode: req.srtMode,
         translationLang: req.translationLang,
+        applyFont: req.srtApplyFont,
+        bodyFontName: req.bodyFontFamily,
+        translationFontName: req.translationFontFamily,
       });
       srtFile = path.join(req.outputDir, `${safeBaseName}.srt`);
       await fs.writeFile(srtFile, `\uFEFF${srtContent}`, 'utf-8');

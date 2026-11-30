@@ -111,6 +111,17 @@ const api: AozoraApi = {
       ipcRenderer.removeListener('app:changeTheme', handler);
     };
   },
+  checkForUpdates: () => ipcRenderer.invoke('app:checkUpdates'),
+  onUpdateAvailable: (listener) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, info: import('../src/shared/types').AppUpdateInfo) => {
+      listener(info);
+    };
+    ipcRenderer.on('app:updateAvailable', handler);
+    return () => {
+      ipcRenderer.removeListener('app:updateAvailable', handler);
+    };
+  },
+  listSystemFonts: () => ipcRenderer.invoke('app:listSystemFonts'),
 };
 
 contextBridge.exposeInMainWorld('aozoraApi', api);

@@ -12,7 +12,8 @@ export const AozoraCatalogSearch: React.FC<AozoraCatalogSearchProps> = ({
   onSelectUrl,
   loadingDoc,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const showRomaji = locale !== 'ja';
   const [status, setStatus] = useState<AozoraCatalogStatus>({
     loaded: false,
     totalWorks: 0,
@@ -170,15 +171,25 @@ export const AozoraCatalogSearch: React.FC<AozoraCatalogSearchProps> = ({
                   className="w-full rounded-lg border border-slate-800 bg-slate-950/75 p-2 text-left transition hover:border-indigo-500/60 hover:bg-slate-800/80 disabled:opacity-50"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <span className="text-xs font-semibold leading-snug text-slate-100">
-                      {item.title}
-                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold leading-snug text-slate-100">
+                        {item.title}
+                      </div>
+                      {showRomaji && item.titleRomaji && (
+                        <div className="truncate text-[10px] text-indigo-300/85">
+                          {item.titleRomaji}
+                        </div>
+                      )}
+                    </div>
                     <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                       {item.orthography}
                     </span>
                   </div>
                   <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-400">
-                    <span className="truncate">{item.author}</span>
+                    <span className="truncate">
+                      {item.author}
+                      {showRomaji && item.authorRomaji ? ` (${item.authorRomaji})` : ''}
+                    </span>
                     <span className="shrink-0 text-[10px] text-indigo-400">
                       {t('catalog.loadAction')}
                     </span>

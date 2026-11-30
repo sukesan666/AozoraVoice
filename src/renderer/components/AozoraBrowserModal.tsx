@@ -35,6 +35,19 @@ const KANA_GROUPS: Array<{ rowLabel: string; chars: string[] }> = [
   { rowLabel: 'わ行', chars: ['わ', 'を', 'ん', 'その他'] },
 ];
 
+const KANA_ROMAJI: Record<string, string> = {
+  あ: 'a', い: 'i', う: 'u', え: 'e', お: 'o',
+  か: 'ka', き: 'ki', く: 'ku', け: 'ke', こ: 'ko',
+  さ: 'sa', し: 'shi', す: 'su', せ: 'se', そ: 'so',
+  た: 'ta', ち: 'chi', つ: 'tsu', て: 'te', と: 'to',
+  な: 'na', に: 'ni', ぬ: 'nu', ね: 'ne', の: 'no',
+  は: 'ha', ひ: 'hi', ふ: 'fu', へ: 'he', ほ: 'ho',
+  ま: 'ma', み: 'mi', む: 'mu', め: 'me', も: 'mo',
+  や: 'ya', ゆ: 'yu', よ: 'yo',
+  ら: 'ra', り: 'ri', る: 'ru', れ: 're', ろ: 'ro',
+  わ: 'wa', を: 'wo', ん: 'n', その他: 'Other',
+};
+
 const PAGE_SIZE = 80;
 
 export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
@@ -42,7 +55,8 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   onClose,
   onSelectUrl,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const showRomaji = locale !== 'ja';
   const [mode, setMode] = useState<'authors' | 'works'>('authors');
   const [selectedInitial, setSelectedInitial] = useState<string>('た'); // 太宰治など定番が見やすい初期値
   const [keyword, setKeyword] = useState('');
@@ -277,7 +291,13 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 placeholder={
-                  mode === 'authors' ? '作家名で絞り込み（ひらがな可）' : '作品名・作家名で絞り込み'
+                  showRomaji
+                    ? mode === 'authors'
+                      ? 'Filter author (Kanji / Kana / Romaji, e.g. Dazai, Poe)'
+                      : 'Filter title or author (Kanji / Kana / Romaji)'
+                    : mode === 'authors'
+                      ? '作家名で絞り込み（ひらがな・ローマ字可）'
+                      : '作品名・作家名で絞り込み（ローマ字可）'
                 }
                 className="w-64 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
@@ -341,7 +361,20 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                           : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white'
                       }`}
                     >
-                      {ch}
+                      {showRomaji && KANA_ROMAJI[ch] ? (
+                        ch === 'その他' ? (
+                          <span>{KANA_ROMAJI[ch]}</span>
+                        ) : (
+                          <span className="inline-flex items-baseline gap-0.5">
+                            <span>{ch}</span>
+                            <span className="text-[9px] font-normal opacity-75">
+                              {KANA_ROMAJI[ch]}
+                            </span>
+                          </span>
+                        )
+                      ) : (
+                        ch
+                      )}
                     </button>
                   );
                 })}
@@ -397,10 +430,16 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                           >
                             <div className="min-w-0">
                               <div className="truncate font-semibold">{a.author}</div>
-                              {a.authorReading && (
-                                <div className="truncate text-[10px] text-slate-500">
-                                  {a.authorReading}
+                              {showRomaji && a.authorRomaji ? (
+                                <div className="truncate text-[10px] text-indigo-300/90">
+                                  {a.authorRomaji}
                                 </div>
+                              ) : (
+                                a.authorReading && (
+                                  <div className="truncate text-[10px] text-slate-500">
+                                    {a.authorReading}
+                                  </div>
+                                )
                               )}
                             </div>
                             <div className="flex shrink-0 items-center gap-1 text-[11px] text-slate-400">
@@ -455,6 +494,11 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                             <div className="text-sm font-semibold text-slate-100 group-hover:text-indigo-200">
                               {item.title}
                             </div>
+                            {showRomaji && item.titleRomaji && (
+                              <div className="mt-0.5 text-[11px] text-indigo-300/85">
+                                {item.titleRomaji}
+                              </div>
+                            )}
                             {item.subtitle && (
                               <div className="mt-0.5 text-[11px] text-slate-400">
                                 {item.subtitle}
@@ -512,13 +556,23 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                             <div className="text-sm font-semibold text-slate-100 group-hover:text-indigo-200">
                               {item.title}
                             </div>
-                            <div className="mt-0.5 text-xs text-slate-400">{item.author}</div>
+                            {showRomaji && item.titleRomaji && (
+                              <div className="mt-0.5 text-[11px] text-indigo-300/85">
+                                {item.titleRomaji}
+                              </div>
+                            )}
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              {item.author}
+                              {showRomaji && item.authorRomaji ? ` (${item.authorRomaji})` : ''}
+                            </div>
                           </div>
                           <div className="mt-2 flex items-center justify-between text-[11px]">
                             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                               {item.orthography}
                             </span>
-                            <span className="font-medium text-indigo-400">読み込む →</span>
+                            <span className="font-medium text-indigo-400">
+                              {t('catalog.loadAction')}
+                            </span>
                           </div>
                         </button>
                       ))}

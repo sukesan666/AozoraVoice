@@ -62,4 +62,26 @@ describe('bookExporter', () => {
     expect(txt.content).toContain('【Part I】');
     expect(txt.content).toContain('Melos was furious.');
   });
+
+  it('HTML出力でローマ字ルビと本文・翻訳フォントが正しく反映される', () => {
+    const res = renderBookHtml(
+      {
+        ...SAMPLE_REQ,
+        rubyMode: 'romaji',
+        bodyFontFamily: '"Yu Mincho", serif',
+        translationFontFamily: '"Georgia", serif',
+      },
+      {
+        'メロスは激怒した。': [
+          { surface: 'メロス', hiragana: 'めろす', romaji: 'merosu', pos: '名詞', hasKanji: false, isSymbol: false },
+          { surface: 'は', hiragana: 'は', romaji: 'wa', pos: '助詞', hasKanji: false, isSymbol: false },
+          { surface: '激怒', hiragana: 'げきど', romaji: 'gekido', pos: '名詞', hasKanji: true, isSymbol: false },
+        ],
+      },
+    );
+    expect(res.content).toContain('<ruby>メロス<rt>merosu</rt></ruby><ruby>は<rt>wa</rt></ruby><ruby>激怒<rt>gekido</rt></ruby>');
+    expect(res.content).toContain('font-size: 0.78em');
+    expect(res.content).toContain('"Yu Mincho", serif');
+    expect(res.content).toContain('"Georgia", serif');
+  });
 });

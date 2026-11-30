@@ -36,6 +36,7 @@ import {
 import { loadAozoraFromUrl, loadLocalAozoraFile } from './services/aozoraLoader';
 import { cancelCurrentExport, exportAudiobook } from './services/audiobookExporter';
 import { exportBookFile } from './services/bookExporter';
+import { listSystemFonts } from './services/fontService';
 import {
   deleteLibraryBook,
   listLibraryBooks,
@@ -55,6 +56,7 @@ import {
   installAivisLocalModelFile,
   synthesizeSpeech,
 } from './services/ttsService';
+import { checkForAppUpdate } from './services/updateService';
 
 const isDev = !app.isPackaged;
 const MIN_ZOOM_PERCENT = 50;
@@ -137,9 +139,24 @@ function createWindow() {
     void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
-  // リロード時も現在の拡大倍率を維持
+  // リロード時も現在の拡大倍率を維持＆起動時バックグラウンドで最新リリースを確認
+  let checkedUpdateOnStartup = false;
   mainWindow.webContents.on('did-finish-load', () => {
     mainWindow?.webContents.setZoomFactor(currentZoomPercent / 100);
+    if (!checkedUpdateOnStartup) {
+      checkedUpdateOnStartup = true;
+      setTimeout(() => {
+        void checkForAppUpdate(app.getVersion())
+          .then((info) => {
+            if (info.hasUpdate && mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('app:updateAvailable', info);
+            }
+          })
+          .catch(() => {
+            // オフラインや一時エラーは静かに無視
+          });
+      }, 3000);
+    }
   });
 
   // キーボードショートカットによる 10% 刻み拡大・縮小（50%〜200%、日本語キーボードの + / ; にも対応）
@@ -389,15 +406,23 @@ function registerIpcHandlers() {
     }
   });
 
+  ipcMain.handle('app:checkUpdates', async () => {
+    return checkForAppUpdate(app.getVersion());
+  });
+
+  ipcMain.handle('app:listSystemFonts', async () => {
+    return listSystemFonts();
+  });
+
   // マイライブラリ（保存・一覧・読込・削除）
   const getLibraryDir = () => path.join(getUserData(), 'library');
 
   ipcMain.handle('library:list', async () => {
-    return listLibraryBooks(getLibraryDir());
+    return listLibraryBooks(getLibraryDir(), getCatalogCacheDir());
   });
 
   ipcMain.handle('library:save', async (_event, project: SavedBookProject) => {
-    return saveLibraryBook(getLibraryDir(), project);
+    return saveLibraryBook(getLibraryDir(), project, getCatalogCacheDir());
   });
 
   ipcMain.handle('library:load', async (_event, id: string) => {
@@ -596,6 +621,48 @@ function setupApplicationMenu() {
           label: m.aozoraGuidelines,
           click: () => {
             void shell.openExternal('https://www.aozora.gr.jp/guide/kijyunn.html');
+          },
+        },
+        { type: 'separator' },
+        {
+          label: m.checkUpdates,
+          click: () => {
+            void (async () => {
+              const win = mainWindow;
+              const loc = MENU_MESSAGES[currentLocale] ?? MENU_MESSAGES.ja;
+              try {
+                const info = await checkForAppUpdate(app.getVersion());
+                if (info.hasUpdate) {
+                  const res = await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                    type: 'info',
+                    title: loc.updateAvailableTitle,
+                    message: loc.updateAvailableMsg
+                      .replace('{latest}', info.latestVersion)
+                      .replace('{current}', info.currentVersion),
+                    buttons: [loc.updateOpenDownload, loc.updateLater],
+                    defaultId: 0,
+                    cancelId: 1,
+                  });
+                  if (res.response === 0) {
+                    await shell.openExternal(info.releaseUrl);
+                  }
+                } else {
+                  await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                    type: 'info',
+                    title: loc.updateUpToDateTitle,
+                    message: loc.updateUpToDateMsg.replace('{current}', info.currentVersion),
+                    buttons: ['OK'],
+                  });
+                }
+              } catch {
+                await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                  type: 'warning',
+                  title: loc.checkUpdates,
+                  message: loc.updateCheckFailed,
+                  buttons: ['OK'],
+                });
+              }
+            })();
           },
         },
       ],

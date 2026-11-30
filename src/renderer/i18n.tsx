@@ -166,6 +166,9 @@ export const JA_MESSAGES = {
   'editor.writingHorizontal': '横書き',
   'editor.writingVertical': '縦書き',
   'editor.verticalHint': '行をクリックするとそこから再生（ホイールで右→左へスクロール）',
+  'editor.repeatLine': '1行リピート（シャドーイング練習）',
+  'editor.findPlaceholder': '作品内を検索（本文・読み・翻訳）...',
+  'editor.bookmarkResume': 'しおりの位置へジャンプ',
 
   // Export Modal
   'export.title': 'オーディオブック・字幕（.srt）一括書き出し',
@@ -252,6 +255,25 @@ export const JA_MESSAGES = {
   'help.tipsShortcut': '• Ctrl+S（または右上の保存ボタン）で編集内容・翻訳・配役をマイライブラリに保存できます。',
   'help.tipsCredit':
     '• 生成した音声を動画やポッドキャストで公開する際は、各音声合成キャラクターの利用規約およびクレジット表記ルールをご確認ください。',
+
+  // Top Notices
+  'notice.savedLibrary': '「{title}」をマイライブラリに保存しました。',
+  'notice.openedLibrary': 'マイライブラリから「{title}」を開きました。',
+  'notice.deletedLibrary': 'マイライブラリから削除しました。',
+  'notice.confirmDeleteLibrary': '「{title}」をマイライブラリから削除しますか？',
+  'notice.savedAiSettings': 'AI・APIキー設定を暗号化して保存しました。',
+  'notice.castDone': '自動キャスティング完了：{count}人の登場人物を検出しました。',
+  'notice.castCancelled': '自動キャスティングを中断しました（推定済みの行のみ反映しました）。',
+  'notice.autoAssigned': '{count}人の登場人物に声を自動割り当てしました。',
+  'notice.translateDone': '翻訳が完了しました（{count}行を {lang} に翻訳）。',
+  'notice.translateCancelled': '翻訳を中断しました（{count}行まで保存しました）。',
+  'notice.translatePartialError':
+    '{count}行まで翻訳して反映しました（途中で一時エラー: {error}）。少し待ってから「未翻訳を翻訳」を押すと続きから再開できます。',
+  'notice.audioPlayError': '音声の再生中にエラーが発生しました。',
+  'notice.ttsError': '音声合成エラー ({engine}): {error}',
+  'notice.loadFailed': '読み込みに失敗しました。',
+  'notice.saveFailed': '保存に失敗しました。',
+  'notice.deleteFailed': '削除に失敗しました。',
 } as const;
 
 export type MessageKey = keyof typeof JA_MESSAGES;
@@ -410,6 +432,9 @@ export const EN_MESSAGES: Record<MessageKey, string> = {
   'editor.writingHorizontal': 'Horizontal',
   'editor.writingVertical': 'Vertical',
   'editor.verticalHint': 'Click any line to play (scroll wheel moves right-to-left)',
+  'editor.repeatLine': 'Repeat single line (Shadowing)',
+  'editor.findPlaceholder': 'Find in book (text / reading / translation)...',
+  'editor.bookmarkResume': 'Jump to bookmark',
 
   // Export Modal
   'export.title': 'Export Audiobook & Subtitles (.srt)',
@@ -495,6 +520,25 @@ export const EN_MESSAGES: Record<MessageKey, string> = {
   'help.tipsShortcut': '• Press Ctrl+S (or click Save) to save readings, cast, and translations to My Library.',
   'help.tipsCredit':
     '• Before publishing generated audio (YouTube, podcasts, etc.), please check the license and credit rules of each TTS voice character.',
+
+  // Top Notices
+  'notice.savedLibrary': 'Saved "{title}" to My Library.',
+  'notice.openedLibrary': 'Opened "{title}" from My Library.',
+  'notice.deletedLibrary': 'Removed from My Library.',
+  'notice.confirmDeleteLibrary': 'Remove "{title}" from My Library?',
+  'notice.savedAiSettings': 'AI & API key settings encrypted and saved.',
+  'notice.castDone': 'Auto-casting complete: detected {count} characters.',
+  'notice.castCancelled': 'Auto-casting cancelled (partial results applied).',
+  'notice.autoAssigned': 'Automatically assigned voices to {count} characters.',
+  'notice.translateDone': 'Translation complete ({count} lines translated to {lang}).',
+  'notice.translateCancelled': 'Translation cancelled ({count} lines saved).',
+  'notice.translatePartialError':
+    'Translated {count} lines (temporary error: {error}). Wait a moment and click "Translate Remaining" to resume.',
+  'notice.audioPlayError': 'An error occurred during audio playback.',
+  'notice.ttsError': 'TTS synthesis error ({engine}): {error}',
+  'notice.loadFailed': 'Failed to load.',
+  'notice.saveFailed': 'Failed to save.',
+  'notice.deleteFailed': 'Failed to delete.',
 };
 
 export const ALL_MESSAGES: Record<UiLocale, Record<MessageKey, string>> = {

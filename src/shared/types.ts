@@ -42,6 +42,10 @@ export interface MorphemeToken {
 
 export interface DisplaySettings {
   fontPreset: FontPresetId;
+  /** PCインストール済みフォントを本文に使う場合のファミリー名（空なら fontPreset を使用） */
+  customBodyFont?: string;
+  /** 翻訳文専用のフォントファミリー名（空なら本文と同じフォントを使用） */
+  translationFont?: string;
   fontSize: FontSizeId;
   readingMode: ReadingDisplayMode;
   writingMode: WritingMode;
@@ -51,6 +55,8 @@ export interface DisplaySettings {
   translationLang: string;
   showSamples?: boolean;
   theme?: ThemeId;
+  sidebarCollapsed?: boolean;
+  displayToolbarCollapsed?: boolean;
 }
 
 export interface ChapterInfo {
@@ -62,7 +68,9 @@ export interface ChapterInfo {
 export interface AozoraDocument {
   id: string;
   title: string;
+  titleRomaji?: string;
   author: string;
+  authorRomaji?: string;
   sourceUrl?: string;
   sourceType: 'aozora-url' | 'local-file' | 'sample';
   /** 青空文庫の底本・入力者・校正者などの奥付情報（取り扱い規準のクレジット保持用） */
@@ -219,9 +227,13 @@ export interface AozoraCatalogItem {
   workId: string;
   title: string;
   titleReading: string;
+  /** 原題（外国人作家など）または作品名読みからのヘボン式ローマ字 */
+  titleRomaji?: string;
   subtitle?: string;
   author: string;
   authorReading: string;
+  /** 青空文庫公式CSVの姓ローマ字・名ローマ字（外国人作家の原語スペル含む） */
+  authorRomaji?: string;
   orthography: string;
   copyrighted: boolean;
   cardUrl: string;
@@ -251,6 +263,7 @@ export interface AozoraSearchResult {
 export interface AozoraAuthorSummary {
   author: string;
   authorReading: string;
+  authorRomaji?: string;
   workCount: number;
 }
 
@@ -306,6 +319,10 @@ export interface ExportAudiobookRequest {
   srtMode: SubtitleMode;
   translationLang: string;
   exportCredits: boolean;
+  /** .srt に <font face="..."> タグで本文・翻訳フォントを埋め込む */
+  srtApplyFont?: boolean;
+  bodyFontFamily?: string;
+  translationFontFamily?: string;
 }
 
 export interface ExportProgressEvent {
@@ -330,6 +347,7 @@ export interface ExportAudiobookResult {
 
 export type BookExportFormat = 'html' | 'md' | 'txt';
 export type BookExportContentMode = 'translation' | 'bilingual' | 'original';
+export type BookExportRubyMode = 'none' | 'furigana' | 'romaji';
 
 export interface ExportBookRequest {
   document: AozoraDocument;
@@ -338,6 +356,10 @@ export interface ExportBookRequest {
   contentMode: BookExportContentMode;
   translationLang: string;
   includeColophon: boolean;
+  /** HTML出力時の日本語原文ルビ（なし / ふりがな / ローマ字） */
+  rubyMode?: BookExportRubyMode;
+  bodyFontFamily?: string;
+  translationFontFamily?: string;
 }
 
 export interface ExportBookResult {
@@ -362,17 +384,30 @@ export interface SavedBookProject {
   engine: TtsEngineId;
   voiceId: string;
   dialogueVoiceId?: string | null;
+  /** しおり（前回再生していた行インデックス） */
+  lastLineIndex?: number;
 }
 
 export interface LibraryBookSummary {
   id: string;
   title: string;
+  titleRomaji?: string;
   author: string;
+  authorRomaji?: string;
   lineCount: number;
   chapterCount: number;
   characterCount: number;
   translatedLangs: string[];
   savedAt: string;
+  lastLineIndex?: number;
+}
+
+export interface AppUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  publishedAt?: string;
 }
 
 export interface AozoraApi {
@@ -417,6 +452,9 @@ export interface AozoraApi {
   onToggleShowSamples: (listener: (show: boolean) => void) => () => void;
   setThemeMenu: (theme: ThemeId) => void;
   onChangeTheme: (listener: (theme: ThemeId) => void) => () => void;
+  checkForUpdates: () => Promise<AppUpdateInfo>;
+  onUpdateAvailable: (listener: (info: AppUpdateInfo) => void) => () => void;
+  listSystemFonts: () => Promise<string[]>;
 }
 
 declare global {

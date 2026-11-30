@@ -118,7 +118,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenAozoraBrowser,
   showSamples,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const showRomaji = locale !== 'ja';
   const [urlInput, setUrlInput] = useState('');
   const [dictSurface, setDictSurface] = useState('');
   const [dictReading, setDictReading] = useState('');
@@ -309,11 +310,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <div className="truncate text-xs font-semibold text-slate-100">
                             {book.title}
                           </div>
+                          {showRomaji && book.titleRomaji && (
+                            <div className="truncate text-[10px] text-indigo-300/85">
+                              {book.titleRomaji}
+                            </div>
+                          )}
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
-                            <span className="truncate">{book.author}</span>
+                            <span className="truncate">
+                              {book.author}
+                              {showRomaji && book.authorRomaji ? ` (${book.authorRomaji})` : ''}
+                            </span>
                             <span>
                               • {book.lineCount} {t('library.linesUnit')}
                             </span>
+                            {typeof book.lastLineIndex === 'number' &&
+                              book.lastLineIndex > 0 &&
+                              book.lineCount > 0 && (
+                                <span className="rounded bg-indigo-500/20 px-1 text-[9px] font-medium text-indigo-300">
+                                  {Math.min(
+                                    100,
+                                    Math.round(((book.lastLineIndex + 1) / book.lineCount) * 100),
+                                  )}
+                                  %
+                                </span>
+                              )}
                             {book.translatedLangs.map((lang) => (
                               <span
                                 key={lang}
@@ -343,7 +363,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={onOpenAozoraBrowser}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-600 px-3.5 py-2.5 text-xs font-bold text-white shadow-sm transition hover:from-indigo-500 hover:to-sky-500"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-500"
             >
               <BookOpen className="h-4 w-4" />
               {t('source.open50on')}

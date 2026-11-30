@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
+import { kanaToHepburnRomaji } from './morphemeService';
 import type {
   AozoraAuthorSummary,
   AozoraBrowseAuthorsQuery,
@@ -98,17 +99,27 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
   const idxTitle = col('作品名');
   const idxTitleReading = col('作品名読み');
   const idxSubtitle = col('副題');
+  const idxOriginalTitle = col('原題');
   const idxOrthography = col('文字遣い種別');
   const idxCopyright = col('作品著作権フラグ');
   const idxLastName = col('姓');
   const idxFirstName = col('名');
   const idxLastNameReading = col('姓読み');
   const idxFirstNameReading = col('名読み');
+  const idxLastNameRomaji = col('姓ローマ字');
+  const idxFirstNameRomaji = col('名ローマ字');
   const idxCardUrl = col('図書カードURL');
   const idxTextUrl = col('テキストファイルURL');
   const idxXhtmlUrl = col('XHTML/HTMLファイルURL');
 
   const get = (r: string[], idx: number) => (idx >= 0 && idx < r.length ? r[idx].trim() : '');
+
+  const toRomajiLabel = (kana: string): string => {
+    const cleaned = kana.trim();
+    if (!cleaned) return '';
+    const romaji = kanaToHepburnRomaji(cleaned).replace(/\s+/g, ' ').trim();
+    return romaji ? romaji.charAt(0).toUpperCase() + romaji.slice(1) : '';
+  };
 
   const workMap = new Map<string, AozoraCatalogItem>();
 
@@ -128,6 +139,15 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
     const firstReading = get(r, idxFirstNameReading);
     const authorReading = [lastReading, firstReading].filter(Boolean).join('');
 
+    // 青空文庫公式CSVの姓ローマ字・名ローマ字を優先（外国人作家の原語スペルも正確に保持）
+    const lastRomaji = get(r, idxLastNameRomaji);
+    const firstRomaji = get(r, idxFirstNameRomaji);
+    const officialAuthorRomaji = [lastRomaji, firstRomaji].filter(Boolean).join(' ').trim();
+    const authorRomaji =
+      officialAuthorRomaji ||
+      [toRomajiLabel(lastReading), toRomajiLabel(firstReading)].filter(Boolean).join(' ') ||
+      undefined;
+
     const existing = workMap.get(workId);
     if (existing) {
       // 同一作品IDに複数人物（翻訳者など）がいる場合は重複しないよう追記
@@ -136,6 +156,11 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
       }
       if (authorReading && !existing.authorReading.includes(authorReading)) {
         existing.authorReading = `${existing.authorReading} ${authorReading}`.trim();
+      }
+      if (authorRomaji && !(existing.authorRomaji ?? '').includes(authorRomaji)) {
+        existing.authorRomaji = existing.authorRomaji
+          ? `${existing.authorRomaji} / ${authorRomaji}`
+          : authorRomaji;
       }
       continue;
     }
@@ -148,13 +173,23 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
     const copyrightRaw = get(r, idxCopyright);
     const copyrighted = copyrightRaw === 'あり';
 
+    const titleReading = get(r, idxTitleReading);
+    const originalTitle = get(r, idxOriginalTitle);
+    // 原題にラテン文字が含まれる場合（外国人作家の翻訳など）はそれを優先、それ以外は作品名読みからローマ字化
+    const titleRomaji =
+      originalTitle && /[A-Za-z]/.test(originalTitle)
+        ? originalTitle
+        : toRomajiLabel(titleReading) || undefined;
+
     workMap.set(workId, {
       workId,
       title,
-      titleReading: get(r, idxTitleReading),
+      titleReading,
+      titleRomaji,
       subtitle: get(r, idxSubtitle) || undefined,
       author,
       authorReading,
+      authorRomaji,
       orthography: get(r, idxOrthography) || '不明',
       copyrighted,
       cardUrl,
@@ -203,9 +238,11 @@ export function searchCatalogItems(
 
     const titleNorm = normalizeForSearch(item.title);
     const titleReadNorm = normalizeForSearch(item.titleReading);
+    const titleRomajiNorm = normalizeForSearch(item.titleRomaji ?? '');
     const authorNorm = normalizeForSearch(item.author);
     const authorReadNorm = normalizeForSearch(item.authorReading);
-    const combined = `${titleNorm} ${titleReadNorm} ${authorNorm} ${authorReadNorm}`;
+    const authorRomajiNorm = normalizeForSearch(item.authorRomaji ?? '');
+    const combined = `${titleNorm} ${titleReadNorm} ${titleRomajiNorm} ${authorNorm} ${authorReadNorm} ${authorRomajiNorm}`;
 
     let allMatch = true;
     let score = 0;
@@ -216,11 +253,24 @@ export function searchCatalogItems(
         break;
       }
       // タイトル完全一致・前方一致を上位に表示
-      if (titleNorm === token) score += 100;
-      else if (titleNorm.startsWith(token) || titleReadNorm.startsWith(token)) score += 50;
-      else if (titleNorm.includes(token)) score += 30;
-      else if (authorNorm.includes(token) || authorReadNorm.includes(token)) score += 20;
-      else score += 10;
+      if (titleNorm === token || titleRomajiNorm === token) score += 100;
+      else if (
+        titleNorm.startsWith(token) ||
+        titleReadNorm.startsWith(token) ||
+        titleRomajiNorm.startsWith(token)
+      ) {
+        score += 50;
+      } else if (titleNorm.includes(token) || titleRomajiNorm.includes(token)) {
+        score += 30;
+      } else if (
+        authorNorm.includes(token) ||
+        authorReadNorm.includes(token) ||
+        authorRomajiNorm.includes(token)
+      ) {
+        score += 20;
+      } else {
+        score += 10;
+      }
     }
 
     if (allMatch) {
@@ -246,7 +296,7 @@ export function searchCatalogItems(
 // ============================================================
 
 function getCacheFilePath(cacheDir: string): string {
-  return path.join(cacheDir, 'aozora-catalog-v1.json');
+  return path.join(cacheDir, 'aozora-catalog-v2.json');
 }
 
 async function tryLoadCacheFromDisk(cacheDir: string): Promise<boolean> {
@@ -402,6 +452,7 @@ export function browseAuthorsItems(
     // 複数著者表記の場合は筆頭著者をキーにする
     const primaryAuthor = item.author.split(' / ')[0].trim();
     const primaryReading = item.authorReading.split(' ')[0].trim();
+    const primaryRomaji = item.authorRomaji?.split(' / ')[0].trim() || undefined;
     if (!primaryAuthor) continue;
 
     const initial = getKanaInitial(primaryReading || primaryAuthor);
@@ -410,17 +461,23 @@ export function browseAuthorsItems(
     }
 
     if (keywordNorm) {
-      const target = normalizeForSearch(`${primaryAuthor} ${primaryReading}`);
+      const target = normalizeForSearch(
+        `${primaryAuthor} ${primaryReading} ${primaryRomaji ?? ''}`,
+      );
       if (!target.includes(keywordNorm)) continue;
     }
 
     const existing = authorMap.get(primaryAuthor);
     if (existing) {
       existing.workCount += 1;
+      if (!existing.authorRomaji && primaryRomaji) {
+        existing.authorRomaji = primaryRomaji;
+      }
     } else {
       authorMap.set(primaryAuthor, {
         author: primaryAuthor,
         authorReading: primaryReading,
+        authorRomaji: primaryRomaji,
         workCount: 1,
       });
     }
@@ -470,7 +527,7 @@ export function browseWorksItems(
 
       if (keywordNorm) {
         const target = normalizeForSearch(
-          `${item.title} ${item.titleReading} ${item.author} ${item.authorReading}`,
+          `${item.title} ${item.titleReading} ${item.titleRomaji ?? ''} ${item.author} ${item.authorReading} ${item.authorRomaji ?? ''}`,
         );
         if (!target.includes(keywordNorm)) return false;
       }
@@ -514,4 +571,48 @@ export async function browseAozoraWorks(
 ): Promise<AozoraBrowseWorksResult> {
   const items = await ensureCatalogLoaded(cacheDir);
   return browseWorksItems(items, query);
+}
+
+/**
+ * 既存のローカルカタログキャッシュから作品・著者の公式ローマ字（原題・外国人作家スペル含む）を補完検索する（ネットワーク通信なし）
+ */
+export async function lookupCatalogRomaji(
+  cacheDir: string,
+  target: { title: string; author: string; sourceUrl?: string },
+): Promise<{ titleRomaji?: string; authorRomaji?: string }> {
+  const loaded = await tryLoadCacheFromDisk(cacheDir);
+  if (!loaded || !memoryCatalog) return {};
+
+  const normTitle = normalizeForSearch(target.title);
+  const normAuthor = normalizeForSearch(target.author);
+  const url = target.sourceUrl?.trim();
+
+  // 1. URL 一致（最優先・完全一致）
+  if (url) {
+    const byUrl = memoryCatalog.find(
+      (item) => item.xhtmlUrl === url || item.textZipUrl === url || item.cardUrl === url,
+    );
+    if (byUrl) {
+      return { titleRomaji: byUrl.titleRomaji, authorRomaji: byUrl.authorRomaji };
+    }
+  }
+
+  // 2. タイトル＋著者一致
+  const byTitleAuthor = memoryCatalog.find(
+    (item) =>
+      normalizeForSearch(item.title) === normTitle &&
+      (normalizeForSearch(item.author) === normAuthor ||
+        normalizeForSearch(item.author.replace(/\s+/g, '')) === normAuthor.replace(/\s+/g, '')),
+  );
+  if (byTitleAuthor) {
+    return { titleRomaji: byTitleAuthor.titleRomaji, authorRomaji: byTitleAuthor.authorRomaji };
+  }
+
+  // 3. タイトルのみ一致（デモ作品など著者表記揺れ時）
+  const byTitle = memoryCatalog.find((item) => normalizeForSearch(item.title) === normTitle);
+  if (byTitle) {
+    return { titleRomaji: byTitle.titleRomaji, authorRomaji: byTitle.authorRomaji };
+  }
+
+  return {};
 }

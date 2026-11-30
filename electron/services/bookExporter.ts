@@ -3,9 +3,12 @@ import path from 'node:path';
 import type {
   AozoraDocument,
   BookExportContentMode,
+  BookExportRubyMode,
   ExportBookRequest,
   ExportBookResult,
+  MorphemeToken,
 } from '../../src/shared/types';
+import { analyzeMorphemesBatch } from './morphemeService';
 
 function sanitizeFileName(name: string): string {
   return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'book';
@@ -141,11 +144,49 @@ export function renderBookMarkdown(req: ExportBookRequest): {
   return { content: `${out.join('\n').trim()}\n`, translatedLines };
 }
 
-export function renderBookHtml(req: ExportBookRequest): {
+function renderRubyTokensHtml(
+  text: string,
+  rubyMode: BookExportRubyMode,
+  tokens?: MorphemeToken[],
+): string {
+  if (rubyMode === 'none' || !tokens || tokens.length === 0) {
+    return escapeHtml(text);
+  }
+  if (rubyMode === 'furigana') {
+    return tokens
+      .map((t) =>
+        t.hasKanji && t.hiragana && t.hiragana !== t.surface
+          ? `<ruby>${escapeHtml(t.surface)}<rt>${escapeHtml(t.hiragana)}</rt></ruby>`
+          : escapeHtml(t.surface),
+      )
+      .join('');
+  }
+  // romaji
+  return tokens
+    .map((t) =>
+      t.isSymbol || !t.romaji
+        ? escapeHtml(t.surface)
+        : `<ruby>${escapeHtml(t.surface)}<rt>${escapeHtml(t.romaji)}</rt></ruby>`,
+    )
+    .join('');
+}
+
+export function renderBookHtml(
+  req: ExportBookRequest,
+  morphemeMap?: Record<string, MorphemeToken[]>,
+): {
   content: string;
   translatedLines: number;
 } {
   const { document: doc, contentMode, translationLang, includeColophon } = req;
+  const rubyMode: BookExportRubyMode =
+    contentMode === 'translation' ? 'none' : (req.rubyMode ?? 'none');
+  const origRubyClass =
+    rubyMode === 'romaji'
+      ? ' book-ruby-romaji'
+      : rubyMode === 'furigana'
+        ? ' book-ruby-furigana'
+        : '';
   const bodyBlocks: string[] = [];
   let translatedLines = 0;
 
@@ -154,25 +195,29 @@ export function renderBookHtml(req: ExportBookRequest): {
     const tr = line.translations?.[translationLang]?.trim() ?? '';
     if (tr) translatedLines++;
 
+    const origHtml = renderRubyTokensHtml(orig, rubyMode, morphemeMap?.[orig]);
+
     if (line.type === 'chapter') {
       const headingText =
         contentMode === 'bilingual' && tr
-          ? `${escapeHtml(orig)} <span class="ch-tr">${escapeHtml(tr)}</span>`
-          : escapeHtml(contentMode === 'translation' ? tr || orig : orig);
-      bodyBlocks.push(`<h2 class="chapter">${headingText}</h2>`);
+          ? `${origHtml} <span class="ch-tr">${escapeHtml(tr)}</span>`
+          : contentMode === 'translation'
+            ? escapeHtml(tr || orig)
+            : origHtml;
+      bodyBlocks.push(`<h2 class="chapter${origRubyClass}">${headingText}</h2>`);
       continue;
     }
 
     if (contentMode === 'bilingual') {
       bodyBlocks.push(
-        `<div class="bilingual-block"><p class="orig">${escapeHtml(orig)}</p>${
+        `<div class="bilingual-block"><p class="orig${origRubyClass}">${origHtml}</p>${
           tr ? `<p class="trans">${escapeHtml(tr)}</p>` : ''
         }</div>`,
       );
     } else if (contentMode === 'translation') {
       bodyBlocks.push(`<p class="para">${escapeHtml(tr || orig)}</p>`);
     } else {
-      bodyBlocks.push(`<p class="para">${escapeHtml(orig)}</p>`);
+      bodyBlocks.push(`<p class="para${origRubyClass}">${origHtml}</p>`);
     }
   }
 
@@ -181,6 +226,14 @@ export function renderBookHtml(req: ExportBookRequest): {
         buildColophonLines(doc, contentMode, translationLang).join('\n'),
       )}</pre></footer>`
     : '';
+
+  const sanitizeCssFont = (raw?: string, fallback = 'Georgia, "Yu Mincho", "Hiragino Mincho ProN", serif') => {
+    const cleaned = (raw ?? '').replace(/[;{}<>]/g, '').trim();
+    return cleaned || fallback;
+  };
+  const bodyCssFont = sanitizeCssFont(req.bodyFontFamily);
+  const transCssFont = sanitizeCssFont(req.translationFontFamily, bodyCssFont);
+  const mainArticleFont = contentMode === 'translation' ? transCssFont : bodyCssFont;
 
   const html = `<!doctype html>
 <html lang="${contentMode === 'original' ? 'ja' : escapeHtml(translationLang)}">
@@ -193,7 +246,7 @@ export function renderBookHtml(req: ExportBookRequest): {
       max-width: 760px;
       margin: 48px auto;
       padding: 0 24px 64px;
-      font-family: Georgia, "Yu Mincho", "Hiragino Mincho ProN", serif;
+      font-family: ${mainArticleFont};
       line-height: 1.9;
       color: #1e293b;
       background: #fdfcf8;
@@ -212,11 +265,16 @@ export function renderBookHtml(req: ExportBookRequest): {
       border-left: 4px solid #4f46e5;
       padding-left: 12px;
     }
-    h2.chapter .ch-tr { font-weight: 400; color: #475569; font-size: 0.95rem; margin-left: 8px; }
+    h2.chapter .ch-tr { font-weight: 400; color: #475569; font-size: 0.95rem; margin-left: 8px; font-family: ${transCssFont}; }
     p.para { margin: 0 0 1em; text-align: justify; }
     .bilingual-block { margin: 0 0 1.4em; padding-bottom: 0.8em; border-bottom: 1px dotted #e2e8f0; }
-    .bilingual-block p.orig { margin: 0 0 0.3em; color: #334155; }
-    .bilingual-block p.trans { margin: 0; color: #0f172a; font-family: Georgia, "Segoe UI", serif; }
+    .bilingual-block p.orig { margin: 0 0 0.3em; color: #334155; font-family: ${bodyCssFont}; }
+    .bilingual-block p.trans { margin: 0; color: #0f172a; font-family: ${transCssFont}; }
+    .book-ruby-romaji { line-height: 2.55; }
+    .book-ruby-furigana { line-height: 2.35; }
+    .book-ruby-romaji ruby, .book-ruby-furigana ruby { ruby-position: over; ruby-align: center; margin-inline: 0.06em; }
+    .book-ruby-romaji rt { font-family: "Segoe UI", "Inter", system-ui, sans-serif; font-size: 0.78em; font-weight: 500; color: #4f46e5; }
+    .book-ruby-furigana rt { font-size: 0.58em; color: #0284c7; }
     footer.colophon {
       margin-top: 64px;
       padding-top: 24px;
@@ -253,18 +311,28 @@ export function renderBookHtml(req: ExportBookRequest): {
 export async function exportBookFile(req: ExportBookRequest): Promise<ExportBookResult> {
   await fs.mkdir(req.outputDir, { recursive: true });
 
-  const suffix =
+  const rubyMode: BookExportRubyMode =
+    req.format === 'html' && req.contentMode !== 'translation' ? (req.rubyMode ?? 'none') : 'none';
+
+  let morphemeMap: Record<string, MorphemeToken[]> | undefined;
+  if (rubyMode !== 'none') {
+    const texts = req.document.lines.map((l) => l.displayText.trim()).filter(Boolean);
+    morphemeMap = await analyzeMorphemesBatch(texts);
+  }
+
+  const baseSuffix =
     req.contentMode === 'original'
       ? 'ja'
       : req.contentMode === 'bilingual'
         ? `bilingual_${req.translationLang}`
         : req.translationLang;
+  const suffix = rubyMode !== 'none' ? `${baseSuffix}_${rubyMode}` : baseSuffix;
   const safeBase = sanitizeFileName(`${req.document.title}_${req.document.author}_${suffix}`);
   const outPath = path.join(req.outputDir, `${safeBase}.${req.format}`);
 
   const rendered =
     req.format === 'html'
-      ? renderBookHtml(req)
+      ? renderBookHtml(req, morphemeMap)
       : req.format === 'md'
         ? renderBookMarkdown(req)
         : renderBookPlainText(req);

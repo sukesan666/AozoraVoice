@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
   Download,
   Edit3,
   Eye,
@@ -8,15 +11,26 @@ import {
   Languages,
   ListMusic,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Play,
+  Repeat1,
   RotateCcw,
   Save,
+  Search,
+  SlidersHorizontal,
   Square,
   Type,
   Volume2,
+  X,
 } from 'lucide-react';
 import { applyDictionary } from '@shared/aozoraParser';
+import {
+  FONT_PRESETS,
+  resolveBodyCssFontFamily,
+  resolveTranslationCssFontFamily,
+} from '@shared/fonts';
 import type {
   AozoraDocument,
   CastCharacter,
@@ -40,9 +54,12 @@ interface ScriptEditorProps {
   speechSource: 'original' | 'translation';
   onSpeechSourceChange: (source: 'original' | 'translation') => void;
   playingIndex: number | null;
+  bookmarkIndex: number | null;
   synthesizingIndex: number | null;
   isContinuousPlaying: boolean;
   isPaused: boolean;
+  repeatSingleLine: boolean;
+  onToggleRepeatSingleLine: () => void;
   onPlaySingleLine: (index: number) => void;
   onStartContinuous: (startIndex: number) => void;
   onTogglePause: () => void;
@@ -56,29 +73,6 @@ interface ScriptEditorProps {
   onSaveToLibrary: () => void;
   onOpenHelp: () => void;
 }
-
-const FONT_PRESETS: Array<{ id: FontPresetId; label: string; cssFamily: string }> = [
-  {
-    id: 'serif',
-    label: '明朝体（小説向け）',
-    cssFamily: '"Yu Mincho", "BIZ UDPMincho", "Hiragino Mincho ProN", Georgia, serif',
-  },
-  {
-    id: 'sans',
-    label: 'ゴシック体（標準）',
-    cssFamily: '"Segoe UI", "Yu Gothic UI", "BIZ UDPGothic", "Meiryo", sans-serif',
-  },
-  {
-    id: 'ud',
-    label: 'UD教科書体',
-    cssFamily: '"UD Digi Kyokasho N-R", "BIZ UDPGothic", "Yu Gothic UI", sans-serif',
-  },
-  {
-    id: 'mono',
-    label: '等幅フォント',
-    cssFamily: '"BIZ UDGothic", "Consolas", "MS Gothic", monospace',
-  },
-];
 
 const FONT_SIZE_CLASSES: Record<
   FontSizeId,
@@ -117,9 +111,12 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   speechSource,
   onSpeechSourceChange,
   playingIndex,
+  bookmarkIndex,
   synthesizingIndex,
   isContinuousPlaying,
   isPaused,
+  repeatSingleLine,
+  onToggleRepeatSingleLine,
   onPlaySingleLine,
   onStartContinuous,
   onTogglePause,
@@ -140,9 +137,93 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   const [translationDraft, setTranslationDraft] = useState('');
   const [morphemeMap, setMorphemeMap] = useState<Record<string, MorphemeToken[]>>({});
   const [analyzingMorphemes, setAnalyzingMorphemes] = useState(false);
+  const [systemFonts, setSystemFonts] = useState<string[]>([]);
+
+  useEffect(() => {
+    void window.aozoraApi?.listSystemFonts?.().then((fonts) => {
+      if (Array.isArray(fonts) && fonts.length > 0) {
+        setSystemFonts(fonts);
+      }
+    });
+  }, []);
+
+  // Ctrl+F 作品内検索
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCursor, setFindCursor] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
 
   const lineRefs = useRef<Record<number, HTMLElement | null>>({});
   const verticalContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // 作品内検索の一致行インデックス一覧（本文・読み・翻訳を対象）
+  const matchedLineIndices = React.useMemo(() => {
+    if (!document || !findQuery.trim()) return [];
+    const q = findQuery.trim().toLowerCase();
+    const lang = displaySettings.translationLang;
+    const hits: number[] = [];
+    for (const line of document.lines) {
+      const hay = [
+        line.displayText,
+        line.customReadingText ?? line.readingText,
+        line.translations?.[lang] ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (hay.includes(q)) {
+        hits.push(line.index);
+      }
+    }
+    return hits;
+  }, [document, findQuery, displaySettings.translationLang]);
+
+  // Ctrl+F / Cmd+F で作品内検索を開く
+  useEffect(() => {
+    const onFindShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (!document) return;
+        e.preventDefault();
+        setFindOpen(true);
+        window.setTimeout(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        }, 10);
+      } else if (e.key === 'Escape' && findOpen) {
+        setFindOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onFindShortcut);
+    return () => window.removeEventListener('keydown', onFindShortcut);
+  }, [document, findOpen]);
+
+  // 作品が切り替わったら作品内検索クエリをクリア
+  useEffect(() => {
+    setFindQuery('');
+    setFindCursor(0);
+  }, [document?.id]);
+
+  // 検索クエリ変更時にカーソルをリセットして最初のヒットへスクロール
+  useEffect(() => {
+    setFindCursor(0);
+    if (matchedLineIndices.length > 0) {
+      lineRefs.current[matchedLineIndices[0]]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+        inline: 'center',
+      });
+    }
+  }, [matchedLineIndices]);
+
+  const jumpToFindMatch = (delta: number) => {
+    if (matchedLineIndices.length === 0) return;
+    const next = (findCursor + delta + matchedLineIndices.length) % matchedLineIndices.length;
+    setFindCursor(next);
+    lineRefs.current[matchedLineIndices[next]]?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'center',
+      inline: 'center',
+    });
+  };
 
   // 形態素解析モードが選択されている場合、未解析の行を40行ずつバックグラウンド解析
   useEffect(() => {
@@ -198,8 +279,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     }
   }, [playingIndex]);
 
-  const activeFont =
-    FONT_PRESETS.find((f) => f.id === displaySettings.fontPreset) ?? FONT_PRESETS[0];
+  const bodyCssFont = resolveBodyCssFontFamily(displaySettings);
+  const translationCssFont = resolveTranslationCssFontFamily(displaySettings);
   const sizeClass = FONT_SIZE_CLASSES[displaySettings.fontSize];
   const activeTheme: ThemeId = displaySettings.theme ?? 'default';
 
@@ -234,6 +315,23 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   if (!document) {
     return (
       <main className="relative flex flex-1 flex-col items-center justify-center p-10 text-center">
+        <button
+          type="button"
+          onClick={() =>
+            onDisplaySettingsChange({
+              ...displaySettings,
+              sidebarCollapsed: !displaySettings.sidebarCollapsed,
+            })
+          }
+          className="absolute top-4 left-4 inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 p-2 text-slate-300 transition hover:bg-slate-800 hover:text-white"
+          title="Toggle Sidebar / サイドバー表示切替"
+        >
+          {displaySettings.sidebarCollapsed ? (
+            <PanelLeftOpen className="h-4 w-4" />
+          ) : (
+            <PanelLeftClose className="h-4 w-4" />
+          )}
+        </button>
         <div className="absolute top-4 right-6 flex items-center gap-2">
           {renderThemeSwitcher()}
           <div
@@ -309,26 +407,64 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     <main className="flex flex-1 flex-col overflow-hidden bg-slate-950">
       {/* 作品ヘッダ＆プレイヤーバー */}
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 bg-slate-900/60 px-6 py-3.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2.5">
-            <h2 className="truncate text-lg font-bold text-slate-100">{document.title}</h2>
-            <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
-              {document.author}
-            </span>
-          </div>
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={() =>
+              onDisplaySettingsChange({
+                ...displaySettings,
+                sidebarCollapsed: !displaySettings.sidebarCollapsed,
+              })
+            }
+            className={`shrink-0 rounded-lg border p-2 transition ${
+              displaySettings.sidebarCollapsed
+                ? 'border-indigo-500/50 bg-indigo-600/20 text-indigo-200 hover:bg-indigo-600/30'
+                : 'border-slate-700 bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+            }`}
+            title="Toggle Sidebar / 左パネル表示切替"
+          >
+            {displaySettings.sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2.5">
+              <h2 className="truncate text-lg font-bold text-slate-100">{document.title}</h2>
+              <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
+                {document.author}
+              </span>
+            </div>
           <div className="mt-0.5 flex items-center gap-3 text-xs text-slate-400">
             <span>{t('editor.totalLines', { count: document.lines.length })}</span>
             {document.chapters.length > 0 && (
               <span>{t('editor.chaptersCount', { count: document.chapters.length })}</span>
             )}
-            {playingIndex !== null && (
+            {playingIndex !== null ? (
               <span className="font-medium text-indigo-400">
                 {t('editor.playingProgress', {
                   current: playingIndex + 1,
                   total: document.lines.length,
-                })}
+                })}{' '}
+                ({Math.min(100, Math.round(((playingIndex + 1) / document.lines.length) * 100))}%)
               </span>
+            ) : (
+              bookmarkIndex !== null &&
+              bookmarkIndex > 0 && (
+                <button
+                  type="button"
+                  onClick={() => scrollToLine(bookmarkIndex)}
+                  className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/25"
+                  title={t('editor.bookmarkResume')}
+                >
+                  <Bookmark className="h-3 w-3" />
+                  {bookmarkIndex + 1} / {document.lines.length} (
+                  {Math.min(100, Math.round(((bookmarkIndex + 1) / document.lines.length) * 100))}%)
+                </button>
+              )
             )}
+          </div>
           </div>
         </div>
 
@@ -359,14 +495,17 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             </button>
           </div>
 
-          {!isContinuousPlaying ? (
+          {!isContinuousPlaying && playingIndex === null ? (
             <button
               type="button"
-              onClick={() => onStartContinuous(playingIndex ?? 0)}
+              onClick={() => onStartContinuous(playingIndex ?? bookmarkIndex ?? 0)}
               className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500"
+              title="Space"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              {playingIndex !== null ? t('editor.playContinue') : t('editor.playFromStart')}
+              {bookmarkIndex !== null && bookmarkIndex > 0
+                ? t('editor.playContinue')
+                : t('editor.playFromStart')}
             </button>
           ) : (
             <>
@@ -397,6 +536,59 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               </button>
             </>
           )}
+
+          {/* 1行リピート（シャドーイング）＆ 作品内検索 (Ctrl+F) */}
+          <button
+            type="button"
+            onClick={onToggleRepeatSingleLine}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+              repeatSingleLine
+                ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                : 'border border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+            }`}
+            title={t('editor.repeatLine')}
+          >
+            <Repeat1 className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  window.setTimeout(() => findInputRef.current?.focus(), 10);
+                }
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+              findOpen
+                ? 'bg-indigo-600/30 text-indigo-200 ring-1 ring-indigo-500/50'
+                : 'border border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Ctrl+F"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onDisplaySettingsChange({
+                ...displaySettings,
+                displayToolbarCollapsed: !displaySettings.displayToolbarCollapsed,
+              })
+            }
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+              !displaySettings.displayToolbarCollapsed
+                ? 'bg-indigo-600/25 text-indigo-200 ring-1 ring-indigo-500/40'
+                : 'border border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Toggle Display Bar / 表示設定バー切替"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+          </button>
 
           <button
             type="button"
@@ -461,24 +653,73 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
       </header>
 
       {/* 表示設定バー（フォント・文字サイズ・3段カード表示切替） */}
+      {!displaySettings.displayToolbarCollapsed && (
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/35 px-6 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-3">
-          {/* フォント選択 */}
-          <div className="flex items-center gap-1.5">
+          {/* 本文フォント選択（プリセット ＋ PCフォント） */}
+          <div className="flex items-center gap-1.5" title="Body Font / 本文フォント">
             <Type className="h-3.5 w-3.5 text-slate-400" />
             <select
-              value={displaySettings.fontPreset}
+              value={
+                displaySettings.customBodyFont
+                  ? `sys:${displaySettings.customBodyFont}`
+                  : `preset:${displaySettings.fontPreset}`
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val.startsWith('sys:')) {
+                  onDisplaySettingsChange({
+                    ...displaySettings,
+                    customBodyFont: val.slice(4),
+                  });
+                } else {
+                  onDisplaySettingsChange({
+                    ...displaySettings,
+                    fontPreset: val.slice(7) as FontPresetId,
+                    customBodyFont: undefined,
+                  });
+                }
+              }}
+              className="max-w-44 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+            >
+              <optgroup label="Presets">
+                {FONT_PRESETS.map((f) => (
+                  <option key={f.id} value={`preset:${f.id}`}>
+                    {t(`editor.font.${f.id}`)}
+                  </option>
+                ))}
+              </optgroup>
+              {systemFonts.length > 0 && (
+                <optgroup label={`PC Fonts (${systemFonts.length})`}>
+                  {systemFonts.map((fontName) => (
+                    <option key={fontName} value={`sys:${fontName}`}>
+                      {fontName}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
+
+          {/* 翻訳フォント選択（本文と同じ or PCフォント） */}
+          <div className="flex items-center gap-1" title="Translation Font / 翻訳フォント">
+            <Languages className="h-3.5 w-3.5 text-sky-400" />
+            <select
+              value={displaySettings.translationFont ?? ''}
               onChange={(e) =>
                 onDisplaySettingsChange({
                   ...displaySettings,
-                  fontPreset: e.target.value as FontPresetId,
+                  translationFont: e.target.value || undefined,
                 })
               }
-              className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+              className="max-w-40 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-sky-200 focus:border-sky-500 focus:outline-none"
             >
-              {FONT_PRESETS.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {t(`editor.font.${f.id}`)}
+              <option value="">
+                {locale === 'ja' ? '翻訳フォント: 本文と同じ' : 'Trans font: Same as body'}
+              </option>
+              {systemFonts.map((fontName) => (
+                <option key={fontName} value={fontName}>
+                  {fontName}
                 </option>
               ))}
             </select>
@@ -607,6 +848,79 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
           )}
         </div>
       </div>
+      )}
+
+      {/* 読書進捗バー */}
+      {document.lines.length > 0 && (playingIndex !== null || bookmarkIndex !== null) && (
+        <div className="h-0.5 w-full bg-slate-800">
+          <div
+            className="h-full bg-indigo-500 transition-all duration-300"
+            style={{
+              width: `${Math.min(
+                100,
+                Math.round((((playingIndex ?? bookmarkIndex ?? 0) + 1) / document.lines.length) * 100),
+              )}%`,
+            }}
+          />
+        </div>
+      )}
+
+      {/* Ctrl+F 作品内検索バー */}
+      {findOpen && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-indigo-500/30 bg-slate-900/90 px-6 py-2 text-xs">
+          <Search className="h-3.5 w-3.5 text-indigo-400" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                jumpToFindMatch(e.shiftKey ? -1 : 1);
+              }
+            }}
+            placeholder={t('editor.findPlaceholder')}
+            className="w-64 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+          />
+          <span className="font-mono text-[11px] text-slate-400">
+            {findQuery.trim()
+              ? matchedLineIndices.length > 0
+                ? `${findCursor + 1} / ${matchedLineIndices.length}`
+                : '0 / 0'
+              : ''}
+          </span>
+          <button
+            type="button"
+            disabled={matchedLineIndices.length === 0}
+            onClick={() => jumpToFindMatch(-1)}
+            className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+            title="Shift+Enter"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={matchedLineIndices.length === 0}
+            onClick={() => jumpToFindMatch(1)}
+            className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+            title="Enter"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery('');
+            }}
+            className="ml-auto rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            title="Esc"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* チャプタージャンプバー */}
       {document.chapters.length > 0 && (
@@ -641,7 +955,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               }
             }}
             className="aozora-vertical-reader flex-1 overflow-x-auto overflow-y-hidden px-12 py-10 text-slate-100"
-            style={{ fontFamily: activeFont.cssFamily }}
+            style={{ fontFamily: bodyCssFont }}
           >
             {/* 扉（タイトル・著者） */}
             <div className="ml-10 border-l border-slate-800/80 pl-8">
@@ -655,6 +969,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             <div className={`space-x-reverse ${sizeClass.body}`}>
               {document.lines.map((line) => {
                 const isPlaying = playingIndex === line.index;
+                const isFindActive =
+                  findOpen &&
+                  matchedLineIndices.length > 0 &&
+                  matchedLineIndices[findCursor] === line.index;
+                const isFindMatched = findOpen && matchedLineIndices.includes(line.index);
                 const tokens = morphemeMap[line.displayText];
                 const useFurigana =
                   displaySettings.readingMode === 'furigana' && Boolean(tokens);
@@ -675,9 +994,13 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                     } ${
                       isPlaying
                         ? 'bg-indigo-600/30 text-white ring-1 ring-indigo-400/60'
-                        : line.type === 'dialogue'
-                          ? 'text-amber-100/95 hover:bg-slate-800/60'
-                          : 'text-slate-100/95 hover:bg-slate-800/60'
+                        : isFindActive
+                          ? 'bg-amber-500/30 text-white ring-1 ring-amber-400/70'
+                          : isFindMatched
+                            ? 'bg-amber-500/15 text-amber-100'
+                            : line.type === 'dialogue'
+                              ? 'text-amber-100/95 hover:bg-slate-800/60'
+                              : 'text-slate-100/95 hover:bg-slate-800/60'
                     }`}
                   >
                     {useFurigana && tokens
@@ -704,7 +1027,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
         <div className="flex-1 overflow-y-auto px-6 py-4">
         <div
           className="mx-auto max-w-4xl space-y-2.5"
-          style={{ fontFamily: activeFont.cssFamily }}
+          style={{ fontFamily: bodyCssFont }}
         >
           {document.lines.map((line) => {
             const isPlaying = playingIndex === line.index;
@@ -715,6 +1038,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             const isEditingReading = editingReadingId === line.id;
             const isEditingTranslation = editingTranslationId === line.id;
             const translationText = line.translations?.[displaySettings.translationLang] ?? '';
+            const isFindActive =
+              findOpen &&
+              matchedLineIndices.length > 0 &&
+              matchedLineIndices[findCursor] === line.index;
+            const isFindMatched = findOpen && matchedLineIndices.includes(line.index);
 
             return (
               <div
@@ -725,9 +1053,13 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 className={`group rounded-xl border p-3.5 transition ${
                   isPlaying
                     ? 'border-indigo-500 bg-indigo-950/40 shadow-md shadow-indigo-950/40'
-                    : line.type === 'chapter'
-                      ? 'border-slate-700/80 bg-slate-900/80'
-                      : 'border-slate-800/80 bg-slate-900/40 hover:border-slate-700'
+                    : isFindActive
+                      ? 'border-amber-400 bg-amber-950/30 ring-1 ring-amber-400/60'
+                      : isFindMatched
+                        ? 'border-amber-500/40 bg-amber-950/15'
+                        : line.type === 'chapter'
+                          ? 'border-slate-700/80 bg-slate-900/80'
+                          : 'border-slate-800/80 bg-slate-900/40 hover:border-slate-700'
                 }`}
               >
                 <div className="flex items-start gap-3">
@@ -902,6 +1234,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                             onChange={(e) => setTranslationDraft(e.target.value)}
                             rows={2}
                             placeholder={`翻訳文 (${displaySettings.translationLang.toUpperCase()}) を入力...`}
+                            style={{ fontFamily: translationCssFont }}
                             className={`w-full rounded-lg border border-sky-500/60 bg-slate-950 px-2.5 py-1.5 text-slate-100 focus:outline-none ${sizeClass.body}`}
                             autoFocus
                           />
@@ -925,6 +1258,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                       ) : (
                         <div className="flex items-start justify-between gap-2 rounded-lg border border-sky-500/15 bg-sky-950/20 px-2.5 py-1.5">
                           <p
+                            style={{ fontFamily: translationCssFont }}
                             className={`leading-relaxed ${
                               translationText
                                 ? line.type === 'chapter'

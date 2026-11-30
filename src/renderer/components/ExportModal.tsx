@@ -11,12 +11,20 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import {
+  resolveBodyCssFontFamily,
+  resolveBodyPrimaryFontName,
+  resolveTranslationCssFontFamily,
+  resolveTranslationPrimaryFontName,
+} from '@shared/fonts';
 import type {
   AozoraDocument,
   AudiobookFormat,
   BookExportContentMode,
   BookExportFormat,
+  BookExportRubyMode,
   DictionaryEntry,
+  DisplaySettings,
   ExportAudiobookResult,
   ExportBookResult,
   ExportProgressEvent,
@@ -35,6 +43,7 @@ interface ExportModalProps {
   voices: TtsVoiceOption[];
   dictionary: DictionaryEntry[];
   translationLang: string;
+  displaySettings: DisplaySettings;
 }
 
 function formatDuration(ms: number): string {
@@ -55,8 +64,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   voices,
   dictionary,
   translationLang,
+  displaySettings,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [exportTab, setExportTab] = useState<'audio' | 'book'>('audio');
   const [outputDir, setOutputDir] = useState('');
   const [format, setFormat] = useState<AudiobookFormat>('m4b');
@@ -67,11 +77,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [srtIncludeSpeaker, setSrtIncludeSpeaker] = useState(true);
   const [srtMaxCharsPerLine, setSrtMaxCharsPerLine] = useState(24);
   const [srtMode, setSrtMode] = useState<SubtitleMode>('original');
+  const [srtApplyFont, setSrtApplyFont] = useState(true);
   const [exportCredits, setExportCredits] = useState(true);
 
   // 翻訳本書き出し用ステート
   const [bookFormat, setBookFormat] = useState<BookExportFormat>('html');
   const [bookContentMode, setBookContentMode] = useState<BookExportContentMode>('bilingual');
+  const [bookRubyMode, setBookRubyMode] = useState<BookExportRubyMode>(() =>
+    displaySettings.readingMode === 'romaji-ruby'
+      ? 'romaji'
+      : displaySettings.readingMode === 'furigana'
+        ? 'furigana'
+        : 'none',
+  );
   const [includeColophon, setIncludeColophon] = useState(true);
   const [bookResult, setBookResult] = useState<ExportBookResult | null>(null);
 
@@ -141,6 +159,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         srtMode,
         translationLang,
         exportCredits,
+        srtApplyFont,
+        bodyFontFamily: resolveBodyPrimaryFontName(displaySettings),
+        translationFontFamily: resolveTranslationPrimaryFontName(displaySettings),
       });
       setResult(res);
     } catch (err) {
@@ -170,6 +191,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         contentMode: bookContentMode,
         translationLang,
         includeColophon,
+        rubyMode: bookFormat === 'html' ? bookRubyMode : 'none',
+        bodyFontFamily: resolveBodyCssFontFamily(displaySettings),
+        translationFontFamily: resolveTranslationCssFontFamily(displaySettings),
       });
       setBookResult(res);
     } catch (err) {
@@ -322,6 +346,28 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     <option value="original">{t('export.bookModeOriginal')}</option>
                   </select>
                 </div>
+
+                {bookFormat === 'html' && bookContentMode !== 'translation' && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <span className="text-slate-400">
+                      {locale === 'ja' ? '日本語ルビ:' : 'Japanese Ruby:'}
+                    </span>
+                    <select
+                      value={bookRubyMode}
+                      disabled={exporting}
+                      onChange={(e) => setBookRubyMode(e.target.value as BookExportRubyMode)}
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+                    >
+                      <option value="none">{locale === 'ja' ? 'ルビなし' : 'None'}</option>
+                      <option value="romaji">
+                        {locale === 'ja' ? 'ローマ字ルビ付き (0.78em)' : 'Romaji Ruby (0.78em)'}
+                      </option>
+                      <option value="furigana">
+                        {locale === 'ja' ? 'ふりがなルビ付き' : 'Furigana Ruby'}
+                      </option>
+                    </select>
+                  </div>
+                )}
 
                 <label className="flex cursor-pointer items-start gap-2 pt-1 text-slate-300">
                   <input
@@ -506,6 +552,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     </option>
                   </select>
                 </div>
+
+                <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    disabled={exporting}
+                    checked={srtApplyFont}
+                    onChange={(e) => setSrtApplyFont(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <span>
+                    {locale === 'ja'
+                      ? `選択中のフォントを字幕に埋め込む (<font face="...">: ${resolveBodyPrimaryFontName(displaySettings)})`
+                      : `Embed selected font in .srt (<font face="...">: ${resolveBodyPrimaryFontName(displaySettings)})`}
+                  </span>
+                </label>
               </div>
             )}
 
