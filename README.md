@@ -131,6 +131,24 @@ The vast collection of Japanese literary classics accessible through this app is
 
 ---
 
+## Acknowledgements
+
+AozoraVoice would not be possible without the incredible open-source projects, tools, and pioneering creators whose work powers or inspired this application. Heartfelt thanks to all of them:
+
+- **Aozora Bunko Volunteers & Maintainers** — for digitizing, proofreading, and preserving Japanese literary heritage for everyone.
+- **Bundled Core Libraries & Tools**:
+  - [**Electron**](https://www.electronjs.org/), [**React**](https://react.dev/), [**Vite**](https://vite.dev/), [**Tailwind CSS**](https://tailwindcss.com/), and [**Lucide Icons**](https://lucide.dev/)
+  - [**kuromoji**](https://github.com/takuyaa/kuromoji.js) & **IPADIC** — Japanese morphological analysis powering Furigana and Romaji ruby
+  - [**FFmpeg**](https://ffmpeg.org/) & [**ffmpeg-static**](https://github.com/eugeneware/ffmpeg-static) — audio encoding, chaptered M4B/MP3 export, and loudness normalization
+  - [**msedge-tts**](https://github.com/Migushthe2nd/MsEdgeTTS) — free built-in multilingual neural TTS
+  - [**cheerio**](https://cheerio.js.org/), [**iconv-lite**](https://github.com/ashtuchkin/iconv-lite), and [**adm-zip**](https://github.com/cthackers/adm-zip) — Aozora XHTML, Shift_JIS, and ZIP parsing
+- **Supported TTS Engines & Open-Weight AI Ecosystems**:
+  - Creators and communities behind **VOICEVOX / VOICEVOX Nemo**, **AivisSpeech / AivisHub**, **SHAREVOX**, **COEIROINK**, **Style-Bert-VITS2**, **Kokoro / Kokoro-FastAPI**, **Ollama**, **LM Studio**, **PLaMo-3**, **Qwen**, and **Gemma**.
+- **Pioneering Inspiration & Reference Concepts**:
+  - All creators of Japanese-learning romaji-ruby typography (such as **Fun Japanese** / **Furifont** concepts), Aozora Bunko readers, and audiobook tools whose pioneering ideas inspired the design and learning features of AozoraVoice.
+
+---
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
