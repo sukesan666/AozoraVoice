@@ -43,7 +43,14 @@ import {
   loadLibraryBook,
   saveLibraryBook,
 } from './services/libraryService';
-import { analyzeMorphemesBatch } from './services/morphemeService';
+import { analyzeMorphemesBatch, clearMorphemeCache } from './services/morphemeService';
+import {
+  cancelSudachiDownload,
+  downloadSudachiFullDictionary,
+  getSudachiStatus,
+  initSudachiPaths,
+  shutdownSudachi,
+} from './services/sudachiService';
 import {
   getPublicAiSettings,
   getResolvedAiSecrets,
@@ -437,6 +444,22 @@ function registerIpcHandlers() {
     return analyzeMorphemesBatch(texts);
   });
 
+  ipcMain.handle('sudachi:status', async () => {
+    return getSudachiStatus();
+  });
+
+  ipcMain.handle('sudachi:downloadFull', async (event) => {
+    const status = await downloadSudachiFullDictionary(getUserData(), (progress) => {
+      event.sender.send('sudachi:progress', progress);
+    });
+    clearMorphemeCache();
+    return status;
+  });
+
+  ipcMain.handle('sudachi:cancelDownload', async () => {
+    cancelSudachiDownload();
+  });
+
   ipcMain.on('app:unsavedState', (_event, payload: { hasUnsaved: boolean; title?: string }) => {
     hasUnsavedChanges = Boolean(payload?.hasUnsaved);
     unsavedDocTitle = payload?.title ?? '';
@@ -673,6 +696,7 @@ function setupApplicationMenu() {
 }
 
 app.whenReady().then(() => {
+  initSudachiPaths(app.getPath('userData'), app.isPackaged ? process.resourcesPath : undefined);
   currentZoomPercent = loadSavedZoomPercent();
   setupApplicationMenu();
   registerIpcHandlers();
@@ -683,6 +707,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  shutdownSudachi();
 });
 
 app.on('window-all-closed', () => {

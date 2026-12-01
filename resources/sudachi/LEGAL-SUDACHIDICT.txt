@@ -1,0 +1,11 @@
+SudachiDict Legal Notice / Third-Party Credits
+
+SudachiDict (small / core / full) is licensed under the Apache License, Version 2.0
+by Works Applications Co., Ltd.
+
+SudachiDict incorporates lexical data derived from:
+- UniDic (National Institute for Japanese Language and Linguistics / NINJAL)
+- mecab-ipadic-NEologd (Toshinori Sato / @overlast)
+
+For full legal notices, please refer to the LEGAL file bundled inside SudachiDict:
+https://github.com/WorksApplications/SudachiDict/blob/develop/LEGAL

@@ -40,6 +40,23 @@ jobs:
       - name: Run tests & typecheck
         run: npm run test && npm run typecheck
 
+      - name: Build bundled Rust sudachi-cli binary
+        shell: bash
+        run: |
+          mkdir -p resources/sudachi
+          git clone --depth 1 --branch v0.6.11 https://github.com/WorksApplications/sudachi.rs.git ./sudachi-src
+          (cd ./sudachi-src && cargo build --release -p sudachi-cli)
+          if [ -f "./sudachi-src/target/release/sudachi.exe" ]; then
+            cp "./sudachi-src/target/release/sudachi.exe" "resources/sudachi/sudachi.exe"
+          elif [ -f "./sudachi-src/target/release/sudachi" ]; then
+            cp "./sudachi-src/target/release/sudachi" "resources/sudachi/sudachi"
+            chmod +x "resources/sudachi/sudachi"
+          fi
+          if [ -f "./sudachi-src/resources/char.def" ]; then
+            cp "./sudachi-src/resources/char.def" "resources/sudachi/char.def"
+          fi
+          rm -rf ./sudachi-src
+
       - name: Build application package
         run: ${{ matrix.cmd }} -- --publish never
 

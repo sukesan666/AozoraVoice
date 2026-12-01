@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookMarked,
   BookOpen,
@@ -27,6 +27,8 @@ import type {
   DictionaryEntry,
   LibraryBookSummary,
   SaveAiSettingsRequest,
+  SudachiDownloadProgress,
+  SudachiStatus,
   TtsEngineStatus,
   TtsVoiceOption,
   TtsVoiceSettings,
@@ -704,6 +706,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {activeTab === 'dict' && (
           <div className="space-y-4">
+            <SudachiStatusCard />
+
             <p className="text-[11px] leading-relaxed text-slate-400">{t('dict.desc')}</p>
 
             <form onSubmit={handleDictSubmit} className="space-y-2">
@@ -763,6 +767,118 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
     </aside>
+  );
+};
+
+const SudachiStatusCard: React.FC = () => {
+  const { locale } = useI18n();
+  const [status, setStatus] = useState<SudachiStatus | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState<SudachiDownloadProgress | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void window.aozoraApi?.getSudachiStatus?.().then(setStatus).catch(() => {});
+    const off = window.aozoraApi?.onSudachiProgress?.((p) => {
+      setProgress(p);
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    setError(null);
+    try {
+      const next = await window.aozoraApi.downloadSudachiFullDict();
+      setStatus(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setDownloading(false);
+      setProgress(null);
+    }
+  };
+
+  const isJa = locale === 'ja';
+
+  return (
+    <div className="space-y-2 rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-indigo-200">
+          {isJa ? '形態素解析エンジン (ルビ精度)' : 'Morphological Engine (Ruby)'}
+        </span>
+        <span
+          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+            status?.activeEngine === 'sudachi'
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-slate-800 text-slate-300'
+          }`}
+        >
+          {status?.activeEngine === 'sudachi'
+            ? `Sudachi (${status.dictionaryEdition ?? 'full'})`
+            : 'kuromoji'}
+        </span>
+      </div>
+
+      <p className="text-[11px] leading-relaxed text-slate-400">
+        {status?.activeEngine === 'sudachi'
+          ? isJa
+            ? 'Rust版 Sudachi + SudachiDict full が常駐稼働中です（古語・固有名詞の高精度ルビに対応）。'
+            : 'Rust Sudachi + SudachiDict full is active for high-accuracy Furigana & Romaji ruby.'
+          : isJa
+            ? 'SudachiDict full（約121MB・Apache-2.0）を導入すると、人名・固有名詞・文語のルビ精度が大幅に向上します。'
+            : 'Download SudachiDict full (~121 MB, Apache-2.0) for higher-accuracy Furigana & Romaji ruby.'}
+      </p>
+
+      {!status?.hasDictionary && (
+        <div className="space-y-1.5">
+          {downloading ? (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-indigo-200">
+                <span className="truncate">{progress?.message ?? 'Downloading...'}</span>
+                <span className="font-mono">{progress?.percent ?? 0}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-indigo-500 transition-all"
+                  style={{ width: `${progress?.percent ?? 0}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void window.aozoraApi.cancelSudachiDownload()}
+                className="text-[10px] text-rose-300 underline hover:text-rose-200"
+              >
+                {isJa ? 'ダウンロードを中止' : 'Cancel download'}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleDownload()}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {isJa
+                ? 'SudachiDict full をダウンロード (121MB)'
+                : 'Download SudachiDict full (121 MB)'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {status?.hasDictionary && !status?.hasBinary && (
+        <p className="text-[10px] leading-snug text-amber-300">
+          {isJa
+            ? '※ 辞書は導入済みですが sudachi バイナリが見つからないため kuromoji で動作中です（リリース版には自動同梱されます）。'
+            : 'Dictionary installed, but sudachi binary not found (bundled automatically in release builds).'}
+        </p>
+      )}
+
+      {error && <p className="text-[10px] text-rose-300">{error}</p>}
+    </div>
   );
 };
 

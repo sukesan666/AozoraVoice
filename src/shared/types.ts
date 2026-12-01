@@ -410,6 +410,25 @@ export interface AppUpdateInfo {
   publishedAt?: string;
 }
 
+export interface SudachiStatus {
+  available: boolean;
+  running: boolean;
+  hasBinary: boolean;
+  hasDictionary: boolean;
+  dictionaryEdition?: 'full' | 'core' | 'custom';
+  binaryPath?: string;
+  dictionaryPath?: string;
+  activeEngine: 'sudachi' | 'kuromoji';
+}
+
+export interface SudachiDownloadProgress {
+  phase: 'downloading' | 'extracting' | 'done' | 'error';
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface AozoraApi {
   loadFromUrl: (url: string) => Promise<AozoraDocument>;
   loadLocalFile: () => Promise<AozoraDocument | null>;
@@ -455,6 +474,10 @@ export interface AozoraApi {
   checkForUpdates: () => Promise<AppUpdateInfo>;
   onUpdateAvailable: (listener: (info: AppUpdateInfo) => void) => () => void;
   listSystemFonts: () => Promise<string[]>;
+  getSudachiStatus: () => Promise<SudachiStatus>;
+  downloadSudachiFullDict: () => Promise<SudachiStatus>;
+  cancelSudachiDownload: () => Promise<void>;
+  onSudachiProgress: (listener: (progress: SudachiDownloadProgress) => void) => () => void;
 }
 
 declare global {

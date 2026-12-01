@@ -138,7 +138,8 @@ AozoraVoice would not be possible without the incredible open-source projects, t
 - **Aozora Bunko Volunteers & Maintainers** — for digitizing, proofreading, and preserving Japanese literary heritage for everyone.
 - **Bundled Core Libraries & Tools**:
   - [**Electron**](https://www.electronjs.org/), [**React**](https://react.dev/), [**Vite**](https://vite.dev/), [**Tailwind CSS**](https://tailwindcss.com/), and [**Lucide Icons**](https://lucide.dev/)
-  - [**kuromoji.js**](https://github.com/takuyaa/kuromoji.js) (by [takuyaa](https://github.com/takuyaa)) & **IPADIC** — Japanese morphological analysis powering the Furigana and Romaji ruby features
+  - [**Sudachi (sudachi.rs)**](https://github.com/WorksApplications/sudachi.rs) & [**SudachiDict**](https://github.com/WorksApplications/SudachiDict) (Apache License 2.0; incorporates UniDic & NEologd lexical data) — high-accuracy Japanese morphological analysis
+  - [**kuromoji.js**](https://github.com/takuyaa/kuromoji.js) (by [takuyaa](https://github.com/takuyaa)) & **IPADIC** — built-in fallback Japanese morphological analysis powering the Furigana and Romaji ruby features
   - [**FFmpeg**](https://ffmpeg.org/) & [**ffmpeg-static**](https://github.com/eugeneware/ffmpeg-static) — audio encoding, chaptered M4B/MP3 export, and loudness normalization
   - [**msedge-tts**](https://github.com/Migushthe2nd/MsEdgeTTS) — free built-in multilingual neural TTS
   - [**cheerio**](https://cheerio.js.org/), [**iconv-lite**](https://github.com/ashtuchkin/iconv-lite), and [**adm-zip**](https://github.com/cthackers/adm-zip) — Aozora XHTML, Shift_JIS, and ZIP parsing

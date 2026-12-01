@@ -1,9 +1,14 @@
 import path from 'node:path';
 import kuromoji, { type IpadicFeatures, type Tokenizer } from 'kuromoji';
 import type { MorphemeToken } from '../../src/shared/types';
+import { analyzeWithSudachi, type SudachiRawToken } from './sudachiService';
 
 let tokenizerPromise: Promise<Tokenizer<IpadicFeatures>> | null = null;
 const analysisCache = new Map<string, MorphemeToken[]>();
+
+export function clearMorphemeCache() {
+  analysisCache.clear();
+}
 
 const KANJI_REGEX = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇]/;
 const SYMBOL_ONLY_REGEX = /^[\s、。，．・！？!?「」『』（）()［］[\]【】…―ー\-—,.:"';/\\]+$/;
@@ -148,13 +153,69 @@ function getTokenizer(): Promise<Tokenizer<IpadicFeatures>> {
   return tokenizerPromise;
 }
 
+function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): MorphemeToken[] {
+  return rawTokens.map((t) => {
+    const surface = t.surface;
+    const isSymbol =
+      t.pos === '補助記号' || t.pos === '記号' || t.pos === '空白' || SYMBOL_ONLY_REGEX.test(surface);
+    const hasKanji = KANJI_REGEX.test(surface);
+
+    if (isSymbol) {
+      return {
+        surface,
+        hiragana: surface,
+        romaji: surface,
+        pos: t.pos,
+        hasKanji: false,
+        isSymbol: true,
+      };
+    }
+
+    const readingKana =
+      t.reading && t.reading !== '*' ? katakanaToHiragana(t.reading) : katakanaToHiragana(surface);
+
+    let romaji: string;
+    if (t.pos === '助詞' && surface === 'は') {
+      romaji = 'wa';
+    } else if (t.pos === '助詞' && surface === 'へ') {
+      romaji = 'e';
+    } else if (t.pos === '助詞' && surface === 'を') {
+      romaji = 'o';
+    } else {
+      romaji = kanaToHepburnRomaji(readingKana);
+    }
+
+    return {
+      surface,
+      hiragana: readingKana,
+      romaji,
+      pos: t.pos,
+      hasKanji,
+      isSymbol: false,
+    };
+  });
+}
+
 /**
  * 1文を形態素解析して、ふりがな・ヘボン式ローマ字付きのトークン配列に変換する
+ * Sudachi (sudachi.rs + SudachiDict full) が利用可能な場合は優先使用し、未導入時は kuromoji へ自動フォールバック
  */
 export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
   const cached = analysisCache.get(text);
   if (cached) return cached;
 
+  // 1. 常駐 Sudachi プロセスを優先利用
+  const sudachiRaw = await analyzeWithSudachi(text);
+  if (sudachiRaw && sudachiRaw.length > 0) {
+    const tokens = sudachiTokensToMorphemes(sudachiRaw);
+    if (analysisCache.size > 5000) {
+      analysisCache.clear();
+    }
+    analysisCache.set(text, tokens);
+    return tokens;
+  }
+
+  // 2. フォールバック: 内蔵 kuromoji
   const tokenizer = await getTokenizer();
   const rawTokens = tokenizer.tokenize(text);
 

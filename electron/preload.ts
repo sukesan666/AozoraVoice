@@ -122,6 +122,21 @@ const api: AozoraApi = {
     };
   },
   listSystemFonts: () => ipcRenderer.invoke('app:listSystemFonts'),
+  getSudachiStatus: () => ipcRenderer.invoke('sudachi:status'),
+  downloadSudachiFullDict: () => ipcRenderer.invoke('sudachi:downloadFull'),
+  cancelSudachiDownload: () => ipcRenderer.invoke('sudachi:cancelDownload'),
+  onSudachiProgress: (listener) => {
+    const handler = (
+      _ipcEvent: Electron.IpcRendererEvent,
+      progress: import('../src/shared/types').SudachiDownloadProgress,
+    ) => {
+      listener(progress);
+    };
+    ipcRenderer.on('sudachi:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('sudachi:progress', handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('aozoraApi', api);

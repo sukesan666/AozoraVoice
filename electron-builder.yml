@@ -17,6 +17,12 @@ asarUnpack:
   - node_modules/ffmpeg-static/**
   - node_modules/kuromoji/dict/**
 
+extraResources:
+  - from: resources/sudachi
+    to: sudachi
+    filter:
+      - "**/*"
+
 win:
   icon: build/icon.png
   target:

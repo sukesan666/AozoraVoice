@@ -6,3 +6,7 @@ release/
 .DS_Store
 .env
 .env.local
+resources/sudachi/sudachi
+resources/sudachi/sudachi.exe
+resources/sudachi/*.dic
+resources/sudachi/*.zip*
