@@ -1,6 +1,7 @@
 import path from 'node:path';
 import kuromoji, { type IpadicFeatures, type Tokenizer } from 'kuromoji';
 import type { MorphemeToken } from '../../src/shared/types';
+import { applyNumericReadingsToTokens } from './japaneseNumberReading';
 import { analyzeWithSudachi, type SudachiRawToken } from './sudachiService';
 
 let tokenizerPromise: Promise<Tokenizer<IpadicFeatures>> | null = null;
@@ -153,8 +154,8 @@ function getTokenizer(): Promise<Tokenizer<IpadicFeatures>> {
   return tokenizerPromise;
 }
 
-function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): MorphemeToken[] {
-  return rawTokens.map((t) => {
+export function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): MorphemeToken[] {
+  const mapped: MorphemeToken[] = rawTokens.map((t) => {
     const surface = t.surface;
     const isSymbol =
       t.pos === '補助記号' || t.pos === '記号' || t.pos === '空白' || SYMBOL_ONLY_REGEX.test(surface);
@@ -194,6 +195,8 @@ function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): MorphemeToken[]
       isSymbol: false,
     };
   });
+
+  return applyNumericReadingsToTokens(mapped, kanaToHepburnRomaji);
 }
 
 /**
@@ -264,12 +267,14 @@ export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
     };
   });
 
+  const mergedTokens = applyNumericReadingsToTokens(tokens, kanaToHepburnRomaji);
+
   // メモリ肥大防止（最大5000文キャッシュ）
   if (analysisCache.size > 5000) {
     analysisCache.clear();
   }
-  analysisCache.set(text, tokens);
-  return tokens;
+  analysisCache.set(text, mergedTokens);
+  return mergedTokens;
 }
 
 export async function analyzeMorphemesBatch(
