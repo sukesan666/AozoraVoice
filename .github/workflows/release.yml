@@ -57,6 +57,20 @@ jobs:
           fi
           rm -rf ./sudachi-src
 
+      - name: Build bundled Rust vibrato tokenize binary
+        shell: bash
+        run: |
+          mkdir -p resources/vibrato
+          git clone --depth 1 --branch v0.5.3 https://github.com/daac-tools/vibrato.git ./vibrato-src
+          (cd ./vibrato-src && cargo build --release -p tokenize)
+          if [ -f "./vibrato-src/target/release/tokenize.exe" ]; then
+            cp "./vibrato-src/target/release/tokenize.exe" "resources/vibrato/tokenize.exe"
+          elif [ -f "./vibrato-src/target/release/tokenize" ]; then
+            cp "./vibrato-src/target/release/tokenize" "resources/vibrato/tokenize"
+            chmod +x "resources/vibrato/tokenize"
+          fi
+          rm -rf ./vibrato-src
+
       - name: Build application package
         run: ${{ matrix.cmd }} -- --publish never
 

@@ -8,10 +8,12 @@ import type {
   TranslateDocumentResult,
 } from '../../src/shared/types';
 import type { ResolvedAiSecrets } from './settingsStore';
+import { analyzeMorphemesBatch } from './morphemeService';
 
 const LANG_NAMES: Record<string, string> = {
   en: 'English',
   zh: 'Simplified Chinese (简体中文)',
+  'zh-TW': 'Traditional Chinese (繁體中文)',
   ko: 'Korean (한국어)',
   fr: 'French (Français)',
   es: 'Spanish (Español)',
@@ -462,6 +464,8 @@ async function callLlmJson(
 interface CastChunkResponse {
   characters?: Array<{
     name: string;
+    en?: string;
+    localized?: string;
     gender?: 'male' | 'female' | 'unknown';
     description?: string;
   }>;
@@ -471,17 +475,49 @@ interface CastChunkResponse {
   }>;
 }
 
+async function fillCharacterRomajiNames(characters: CastCharacter[]): Promise<void> {
+  const targets = characters.filter((c) => c.name && c.name !== 'ナレーター' && !c.romajiName);
+  if (targets.length === 0) return;
+  try {
+    const analyzed = await analyzeMorphemesBatch(targets.map((c) => c.name));
+    for (const ch of targets) {
+      const tokens = analyzed[ch.name];
+      if (!tokens || tokens.length === 0) continue;
+      const romaji = tokens
+        .map((t) => t.romaji.trim())
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ')
+        .trim();
+      if (romaji) {
+        ch.romajiName = romaji;
+      }
+    }
+  } catch {
+    // ローマ字生成に失敗してもキャスティング本体は継続
+  }
+}
+
 export async function runAutoCast(
   doc: AozoraDocument,
   secrets: ResolvedAiSecrets,
   onProgress: (ev: AiTaskProgressEvent) => void,
+  targetLang?: string,
 ): Promise<AutoCastResult> {
   activeAiCancelled = false;
 
   const dialogueIndices = doc.lines.filter((l) => l.type === 'dialogue').map((l) => l.index);
   if (dialogueIndices.length === 0) {
     return {
-      characters: [{ name: 'ナレーター', gender: 'unknown', lineCount: doc.lines.length }],
+      characters: [
+        {
+          name: 'ナレーター',
+          gender: 'unknown',
+          lineCount: doc.lines.length,
+          localizedNames: { en: 'Narrator' },
+          romajiName: 'Narrator',
+        },
+      ],
       assignments: {},
     };
   }
@@ -489,14 +525,23 @@ export async function runAutoCast(
   const CHUNK_SIZE = secrets.llmProvider === 'local' ? 20 : 45;
   const knownCharacters = new Map<string, CastCharacter>();
   const assignments: Record<number, string> = {};
+  const extraLang =
+    targetLang && targetLang !== 'ja' && targetLang !== 'en' ? targetLang : undefined;
+  const extraLangName = extraLang ? (LANG_NAMES[extraLang] ?? extraLang) : undefined;
 
   const systemPrompt = [
     'あなたは日本語文学の朗読ディレクターです。',
     '与えられた小説の台本（行番号・種別・本文）を読み、typeが"dialogue"（セリフ）の各行について誰が話しているかを正確に推定してください。',
     '必ず以下のJSON形式のみで返答してください:',
-    '{"characters":[{"name":"メロス","gender":"male","description":"主人公の牧人"}],"assignments":[{"index":3,"character":"メロス"}]}',
+    extraLang
+      ? `{"characters":[{"name":"メロス","en":"Melos","localized":"(${extraLangName}での自然な役名)","gender":"male","description":"主人公の牧人"}],"assignments":[{"index":3,"character":"メロス"}]}`
+      : '{"characters":[{"name":"メロス","en":"Melos","gender":"male","description":"主人公の牧人"}],"assignments":[{"index":3,"character":"メロス"}]}',
     'ルール:',
     '- 登場人物名は作品全体で表記を統一すること（例: 既知リストにある名前を優先使用）',
+    '- 各登場人物には英語名 "en" を必ず付与すること（固有名詞は自然な英語表記、老爺→Old Man、下人→Servant、妹→Younger Sister など）',
+    ...(extraLangName
+      ? [`- 各登場人物には ${extraLangName} での自然な役名 "localized" も付与すること`]
+      : []),
     '- 地の文（narration）や見出し（chapter）はassignmentsに含めないこと',
     '- 話者が特定できないモブは「群衆」「若い衆」「老人」など自然な役名にすること',
   ].join('\n');
@@ -559,13 +604,21 @@ export async function runAutoCast(
     for (const ch of parsed.characters ?? []) {
       const name = ch.name?.trim();
       if (!name || name === 'ナレーター') continue;
-      if (!knownCharacters.has(name)) {
+      const localizedNames: Record<string, string> = {};
+      if (ch.en?.trim()) localizedNames.en = ch.en.trim();
+      if (extraLang && ch.localized?.trim()) localizedNames[extraLang] = ch.localized.trim();
+
+      const existing = knownCharacters.get(name);
+      if (!existing) {
         knownCharacters.set(name, {
           name,
           gender: ch.gender === 'male' || ch.gender === 'female' ? ch.gender : 'unknown',
           description: ch.description,
           lineCount: 0,
+          ...(Object.keys(localizedNames).length > 0 ? { localizedNames } : {}),
         });
+      } else if (Object.keys(localizedNames).length > 0) {
+        existing.localizedNames = { ...(existing.localizedNames ?? {}), ...localizedNames };
       }
     }
 
@@ -589,6 +642,7 @@ export async function runAutoCast(
   }
 
   const sortedChars = Array.from(knownCharacters.values()).sort((a, b) => b.lineCount - a.lineCount);
+  await fillCharacterRomajiNames(sortedChars);
 
   onProgress({
     task: 'cast',

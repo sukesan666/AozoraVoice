@@ -1,11 +1,31 @@
 import path from 'node:path';
 import kuromoji, { type IpadicFeatures, type Tokenizer } from 'kuromoji';
-import type { MorphemeToken } from '../../src/shared/types';
+import type { MorphemeEnginePreference, MorphemeToken } from '../../src/shared/types';
+import {
+  analyzeBatchWithExtraEngine,
+  type GenericRawToken,
+} from './extraMorphemeEngines';
 import { applyNumericReadingsToTokens } from './japaneseNumberReading';
-import { analyzeWithSudachi, type SudachiRawToken } from './sudachiService';
+import {
+  analyzeBatchWithSudachi,
+  analyzeWithSudachi,
+  type SudachiRawToken,
+} from './sudachiService';
 
 let tokenizerPromise: Promise<Tokenizer<IpadicFeatures>> | null = null;
 const analysisCache = new Map<string, MorphemeToken[]>();
+let preferredMorphemeEngine: MorphemeEnginePreference = 'sudachi';
+
+export function getPreferredMorphemeEngine(): MorphemeEnginePreference {
+  return preferredMorphemeEngine;
+}
+
+export function setPreferredMorphemeEngine(engine: MorphemeEnginePreference) {
+  if (preferredMorphemeEngine !== engine) {
+    preferredMorphemeEngine = engine;
+    analysisCache.clear();
+  }
+}
 
 export function clearMorphemeCache() {
   analysisCache.clear();
@@ -199,29 +219,7 @@ export function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): Morpheme
   return applyNumericReadingsToTokens(mapped, kanaToHepburnRomaji);
 }
 
-/**
- * 1文を形態素解析して、ふりがな・ヘボン式ローマ字付きのトークン配列に変換する
- * Sudachi (sudachi.rs + SudachiDict full) が利用可能な場合は優先使用し、未導入時は kuromoji へ自動フォールバック
- */
-export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
-  const cached = analysisCache.get(text);
-  if (cached) return cached;
-
-  // 1. 常駐 Sudachi プロセスを優先利用
-  const sudachiRaw = await analyzeWithSudachi(text);
-  if (sudachiRaw && sudachiRaw.length > 0) {
-    const tokens = sudachiTokensToMorphemes(sudachiRaw);
-    if (analysisCache.size > 5000) {
-      analysisCache.clear();
-    }
-    analysisCache.set(text, tokens);
-    return tokens;
-  }
-
-  // 2. フォールバック: 内蔵 kuromoji
-  const tokenizer = await getTokenizer();
-  const rawTokens = tokenizer.tokenize(text);
-
+function kuromojiTokensToMorphemes(rawTokens: IpadicFeatures[]): MorphemeToken[] {
   const tokens: MorphemeToken[] = rawTokens.map((t) => {
     const surface = t.surface_form;
     const isSymbol = t.pos === '記号' || SYMBOL_ONLY_REGEX.test(surface);
@@ -267,10 +265,102 @@ export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
     };
   });
 
-  const mergedTokens = applyNumericReadingsToTokens(tokens, kanaToHepburnRomaji);
+  return applyNumericReadingsToTokens(tokens, kanaToHepburnRomaji);
+}
 
-  // メモリ肥大防止（最大5000文キャッシュ）
-  if (analysisCache.size > 5000) {
+export function genericTokensToMorphemes(rawTokens: GenericRawToken[]): MorphemeToken[] {
+  const mapped: MorphemeToken[] = rawTokens.map((t) => {
+    const surface = t.surface;
+    const isSymbol =
+      t.pos === '補助記号' ||
+      t.pos === '記号' ||
+      t.pos === '特殊' ||
+      t.pos === '空白' ||
+      t.pos === 'PUNCT' ||
+      SYMBOL_ONLY_REGEX.test(surface);
+    const hasKanji = KANJI_REGEX.test(surface);
+
+    if (isSymbol) {
+      return {
+        surface,
+        hiragana: surface,
+        romaji: surface,
+        pos: t.pos,
+        hasKanji: false,
+        isSymbol: true,
+      };
+    }
+
+    const readingKana =
+      t.reading && t.reading !== '*' ? katakanaToHiragana(t.reading) : katakanaToHiragana(surface);
+
+    let romaji: string;
+    if (t.pos === '助詞' && surface === 'は') {
+      romaji = 'wa';
+    } else if (t.pos === '助詞' && surface === 'へ') {
+      romaji = 'e';
+    } else if (t.pos === '助詞' && surface === 'を') {
+      romaji = 'o';
+    } else {
+      const pronSource =
+        t.pronunciation && t.pronunciation !== '*' ? t.pronunciation : readingKana;
+      romaji = kanaToHepburnRomaji(pronSource);
+    }
+
+    return {
+      surface,
+      hiragana: readingKana,
+      romaji,
+      pos: t.pos,
+      hasKanji,
+      isSymbol: false,
+    };
+  });
+
+  return applyNumericReadingsToTokens(mapped, kanaToHepburnRomaji);
+}
+
+/**
+ * 1文を形態素解析して、ふりがな・ヘボン式ローマ字付きのトークン配列に変換する
+ * 選択中のエンジン（Sudachi / Vibrato / Lindera / Juman++ / GiNZA）を優先使用し、未導入時は kuromoji へ自動フォールバック
+ */
+export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
+  const cached = analysisCache.get(text);
+  if (cached) return cached;
+
+  // 1. 常駐 Sudachi プロセス
+  if (preferredMorphemeEngine === 'sudachi') {
+    const sudachiRaw = await analyzeWithSudachi(text);
+    if (sudachiRaw && sudachiRaw.length > 0) {
+      const tokens = sudachiTokensToMorphemes(sudachiRaw);
+      if (analysisCache.size > 10000) {
+        analysisCache.clear();
+      }
+      analysisCache.set(text, tokens);
+      return tokens;
+    }
+  } else if (
+    preferredMorphemeEngine === 'vibrato' ||
+    preferredMorphemeEngine === 'lindera' ||
+    preferredMorphemeEngine === 'ginza'
+  ) {
+    const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, [text]);
+    if (extraBatch && extraBatch[0] && extraBatch[0].length > 0) {
+      const tokens = genericTokensToMorphemes(extraBatch[0]);
+      if (analysisCache.size > 10000) {
+        analysisCache.clear();
+      }
+      analysisCache.set(text, tokens);
+      return tokens;
+    }
+  }
+
+  // 2. フォールバック: 内蔵 kuromoji
+  const tokenizer = await getTokenizer();
+  const mergedTokens = kuromojiTokensToMorphemes(tokenizer.tokenize(text));
+
+  // メモリ肥大防止（最大10000文キャッシュ）
+  if (analysisCache.size > 10000) {
     analysisCache.clear();
   }
   analysisCache.set(text, mergedTokens);
@@ -282,8 +372,70 @@ export async function analyzeMorphemesBatch(
 ): Promise<Record<string, MorphemeToken[]>> {
   const uniqueTexts = Array.from(new Set(texts.filter((t) => t.trim().length > 0)));
   const result: Record<string, MorphemeToken[]> = {};
+  const uncached: string[] = [];
+
   for (const text of uniqueTexts) {
-    result[text] = await analyzeMorphemes(text);
+    const cached = analysisCache.get(text);
+    if (cached) {
+      result[text] = cached;
+    } else {
+      uncached.push(text);
+    }
+  }
+
+  if (uncached.length === 0) {
+    return result;
+  }
+
+  // 選択中の常駐エンジン（Sudachi / Vibrato / Lindera / Juman++ / GiNZA）で一括解析
+  if (preferredMorphemeEngine === 'sudachi') {
+    const sudachiBatch = await analyzeBatchWithSudachi(uncached);
+    if (sudachiBatch && sudachiBatch.length === uncached.length) {
+      if (analysisCache.size + uncached.length > 10000) {
+        analysisCache.clear();
+      }
+      for (let i = 0; i < uncached.length; i++) {
+        const text = uncached[i];
+        const tokens = sudachiTokensToMorphemes(sudachiBatch[i] ?? []);
+        analysisCache.set(text, tokens);
+        result[text] = tokens;
+      }
+      return result;
+    }
+  } else if (
+    preferredMorphemeEngine === 'vibrato' ||
+    preferredMorphemeEngine === 'lindera' ||
+    preferredMorphemeEngine === 'ginza'
+  ) {
+    const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, uncached);
+    if (extraBatch && extraBatch.length === uncached.length) {
+      if (analysisCache.size + uncached.length > 10000) {
+        analysisCache.clear();
+      }
+      for (let i = 0; i < uncached.length; i++) {
+        const text = uncached[i];
+        const tokens = genericTokensToMorphemes(extraBatch[i] ?? []);
+        analysisCache.set(text, tokens);
+        result[text] = tokens;
+      }
+      return result;
+    }
+  }
+
+  // Sudachi 未導入・失敗時は内蔵 kuromoji へフォールバック
+  // メインプロセスのイベントループ（ウィンドウ描画・IPC応答）をブロックしないよう10行ごとに譲る
+  const tokenizer = await getTokenizer();
+  if (analysisCache.size + uncached.length > 10000) {
+    analysisCache.clear();
+  }
+  for (let i = 0; i < uncached.length; i++) {
+    const text = uncached[i];
+    const tokens = kuromojiTokensToMorphemes(tokenizer.tokenize(text));
+    analysisCache.set(text, tokens);
+    result[text] = tokens;
+    if ((i + 1) % 10 === 0 && i + 1 < uncached.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
   return result;
 }

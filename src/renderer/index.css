@@ -24,9 +24,9 @@
   background: rgba(148, 163, 184, 0.65);
 }
 
-/* 形態素解析ルビ（Fun Japanese 風 ローマ字ルビ / ふりがなルビ） */
+/* 形態素解析ルビ（ローマ字ルビ / ふりがなルビ） */
 .aozora-ruby-line {
-  line-height: 2.35;
+  line-height: calc(1.75 + var(--aozora-ruby-scale, 0.78) * 1.05);
 }
 
 .aozora-ruby-line ruby {
@@ -36,12 +36,12 @@
 }
 
 .aozora-ruby-romaji {
-  line-height: 2.55;
+  line-height: calc(1.75 + var(--aozora-ruby-scale, 0.78) * 1.05);
 }
 
 .aozora-ruby-romaji rt {
   font-family: 'Segoe UI', 'Inter', system-ui, sans-serif;
-  font-size: 0.78em;
+  font-size: calc(var(--aozora-ruby-scale, 0.78) * 1em);
   font-weight: 500;
   letter-spacing: 0.02em;
   color: rgb(165 180 252); /* indigo-300 */
@@ -49,9 +49,28 @@
 }
 
 .aozora-ruby-furigana rt {
-  font-size: 0.58em;
+  font-size: calc(var(--aozora-ruby-scale, 0.58) * 1em);
   color: rgb(125 211 252); /* sky-300 */
   user-select: text;
+}
+
+/* 作品タイトル用のコンパクトなローマ字ルビ */
+.aozora-title-ruby {
+  line-height: 1.9;
+}
+
+.aozora-title-ruby ruby {
+  ruby-position: over;
+  ruby-align: center;
+  margin-inline: 0.06em;
+}
+
+.aozora-title-ruby rt {
+  font-family: 'Segoe UI', 'Inter', system-ui, sans-serif;
+  font-size: 0.55em;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgb(165 180 252);
 }
 
 /* 文庫本風 縦書き読書モード */
@@ -142,4 +161,24 @@ html[data-theme='pink'] ::-webkit-scrollbar-thumb {
 
 html[data-theme='pink'] ::-webkit-scrollbar-thumb:hover {
   background: rgba(244, 114, 182, 0.7);
+}
+
+/* 長編作品のスクロール・ルビ更新を大幅に軽量化（画面外カードのレイアウト計算をスキップ） */
+.aozora-script-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 112px;
+}
+
+@keyframes aozora-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.aozora-indeterminate-bar {
+  width: 35%;
+  animation: aozora-indeterminate 1.2s ease-in-out infinite;
 }

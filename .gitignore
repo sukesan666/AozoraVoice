@@ -10,3 +10,7 @@ resources/sudachi/sudachi
 resources/sudachi/sudachi.exe
 resources/sudachi/*.dic
 resources/sudachi/*.zip*
+resources/vibrato/tokenize
+resources/vibrato/tokenize.exe
+resources/vibrato/*.dic*
+resources/vibrato/*.tar.*

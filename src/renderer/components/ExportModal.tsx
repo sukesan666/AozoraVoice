@@ -194,6 +194,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         rubyMode: bookFormat === 'html' ? bookRubyMode : 'none',
         bodyFontFamily: resolveBodyCssFontFamily(displaySettings),
         translationFontFamily: resolveTranslationCssFontFamily(displaySettings),
+        dictionary,
       });
       setBookResult(res);
     } catch (err) {

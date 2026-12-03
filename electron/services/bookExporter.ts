@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { applyDictionaryToMorphemes } from '../../src/shared/morphemeDictionary';
 import type {
   AozoraDocument,
   BookExportContentMode,
@@ -317,7 +318,15 @@ export async function exportBookFile(req: ExportBookRequest): Promise<ExportBook
   let morphemeMap: Record<string, MorphemeToken[]> | undefined;
   if (rubyMode !== 'none') {
     const texts = req.document.lines.map((l) => l.displayText.trim()).filter(Boolean);
-    morphemeMap = await analyzeMorphemesBatch(texts);
+    const rawMap = await analyzeMorphemesBatch(texts);
+    if (req.dictionary && req.dictionary.length > 0) {
+      morphemeMap = {};
+      for (const [k, tokens] of Object.entries(rawMap)) {
+        morphemeMap[k] = applyDictionaryToMorphemes(tokens, req.dictionary) ?? tokens;
+      }
+    } else {
+      morphemeMap = rawMap;
+    }
   }
 
   const baseSuffix =

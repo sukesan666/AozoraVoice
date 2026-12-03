@@ -5,8 +5,10 @@ export type TtsEngineId =
   | 'aivisspeech'
   | 'coeiroink'
   | 'style-bert-vits2'
+  | 'voiceger'
   | 'kokoro'
   | 'edge-tts'
+  | 'google-tts'
   | 'openai-tts';
 
 export interface TtsEnginePreset {
@@ -74,6 +76,16 @@ export const TTS_ENGINE_PRESETS: TtsEnginePreset[] = [
     supportsStyleWeight: true,
   },
   {
+    id: 'voiceger',
+    name: 'Voiceger（ずんだもん多言語TTS）',
+    shortName: 'Voiceger',
+    defaultUrl: 'http://127.0.0.1:9880',
+    description: 'GPT-SoVITS系ローカル多言語TTS（Voiceger API / VOICEVOX互換コネクター両対応）',
+    guideHint:
+      'Voiceger ローカルサーバー（既定: 9880番）または VOICEVOX互換コネクターのURLを指定して「再確認」を押してください。',
+    isMultilingual: true,
+  },
+  {
     id: 'kokoro',
     name: 'Kokoro TTS（海外OSS・多言語）',
     shortName: 'Kokoro',
@@ -85,10 +97,19 @@ export const TTS_ENGINE_PRESETS: TtsEnginePreset[] = [
   },
   {
     id: 'edge-tts',
-    name: 'Edge TTS（無料・多言語対応）',
-    shortName: 'Edge TTS',
+    name: 'Microsoft Edge TTS（無料・多言語）',
+    shortName: 'MS Edge TTS',
     defaultUrl: 'https://speech.platform.bing.com',
-    description: 'APIキー不要・無料で英語・中国語・韓国語・仏語・西語・日本語の自然な音声を生成',
+    description: 'Microsoft製の無料ニューラル音声。APIキー不要で英語・中国語・韓国語・欧州語・日本語に対応',
+    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。',
+    isMultilingual: true,
+  },
+  {
+    id: 'google-tts',
+    name: 'Google TTS（無料・多言語）',
+    shortName: 'Google TTS',
+    defaultUrl: 'https://translate.googleapis.com',
+    description: 'Google翻訳の無料音声合成。APIキー不要で日本語・英語・中国語・韓国語・欧州語に対応',
     guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。',
     isMultilingual: true,
   },

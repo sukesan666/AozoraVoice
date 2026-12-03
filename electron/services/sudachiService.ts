@@ -53,8 +53,10 @@ export function parseSudachiOutput(output: string): SudachiRawToken[] {
 }
 
 interface PendingRequest {
-  text: string;
-  resolve: (tokens: SudachiRawToken[]) => void;
+  payload: string;
+  expectedCount: number;
+  collected: SudachiRawToken[][];
+  resolve: (results: SudachiRawToken[][]) => void;
   reject: (err: Error) => void;
 }
 
@@ -107,21 +109,49 @@ export class SudachiProcessManager {
   }
 
   analyze(text: string): Promise<SudachiRawToken[]> {
+    return this.analyzeBatch([text]).then((results) => results[0] ?? []);
+  }
+
+  analyzeBatch(texts: string[]): Promise<SudachiRawToken[][]> {
     if (!this.spec) {
       return Promise.reject(new Error('Sudachi is not configured.'));
     }
     if (this.consecutiveCrashes >= this.maxConsecutiveCrashes) {
       return Promise.reject(new Error('Sudachi crashed repeatedly; falling back.'));
     }
-
-    // sudachi-cli は1行単位で EOS を返すため、入力内の改行はスペースに正規化
-    const singleLine = text.replace(/\r?\n/g, ' ').trim();
-    if (!singleLine) {
+    if (texts.length === 0) {
       return Promise.resolve([]);
     }
 
+    // sudachi-cli は1行単位で EOS を返すため、各文の改行はスペースに正規化し、空行は送信対象から除外
+    const normalized = texts.map((t) => t.replace(/\r?\n/g, ' ').trim());
+    const nonEmptyIndices: number[] = [];
+    const nonEmptyLines: string[] = [];
+    for (let i = 0; i < normalized.length; i++) {
+      if (normalized[i].length > 0) {
+        nonEmptyIndices.push(i);
+        nonEmptyLines.push(normalized[i]);
+      }
+    }
+
+    if (nonEmptyLines.length === 0) {
+      return Promise.resolve(texts.map(() => []));
+    }
+
     return new Promise((resolve, reject) => {
-      this.queue.push({ text: singleLine, resolve, reject });
+      this.queue.push({
+        payload: nonEmptyLines.join('\n'),
+        expectedCount: nonEmptyLines.length,
+        collected: [],
+        resolve: (batchResults) => {
+          const out: SudachiRawToken[][] = texts.map(() => []);
+          for (let i = 0; i < nonEmptyIndices.length; i++) {
+            out[nonEmptyIndices[i]] = batchResults[i] ?? [];
+          }
+          resolve(out);
+        },
+        reject,
+      });
       this.pump();
     });
   }
@@ -172,7 +202,7 @@ export class SudachiProcessManager {
 
   private handleStdoutChunk(chunk: string) {
     this.stdoutBuffer += chunk;
-    // EOS 行を検出するたびに現在のアクティブ要求を完了する
+    // EOS 行を検出するたびに現在のアクティブ要求へ結果を追加し、規定数に達したら完了する
     while (this.active) {
       const match = /(?:^|\r?\n)EOS\r?\n/.exec(this.stdoutBuffer);
       if (!match) break;
@@ -180,6 +210,11 @@ export class SudachiProcessManager {
       const blockEnd = match.index + match[0].length;
       const block = this.stdoutBuffer.slice(0, blockEnd);
       this.stdoutBuffer = this.stdoutBuffer.slice(blockEnd);
+
+      this.active.collected.push(parseSudachiOutput(block));
+      if (this.active.collected.length < this.active.expectedCount) {
+        continue;
+      }
 
       const req = this.active;
       this.active = null;
@@ -189,7 +224,7 @@ export class SudachiProcessManager {
       }
 
       this.consecutiveCrashes = 0;
-      req.resolve(parseSudachiOutput(block));
+      req.resolve(req.collected);
       this.pump();
     }
   }
@@ -228,6 +263,7 @@ export class SudachiProcessManager {
 
     const next = this.queue.shift()!;
     this.active = next;
+    const timeoutMs = Math.max(this.requestTimeoutMs, next.expectedCount * 150);
     this.activeTimer = setTimeout(() => {
       if (this.active !== next) return;
       // タイムアウト時はプロセスを強制再起動
@@ -238,10 +274,10 @@ export class SudachiProcessManager {
       }
       this.proc = null;
       this.handleProcessFailure(new Error('Sudachi analysis timed out.'));
-    }, this.requestTimeoutMs);
+    }, timeoutMs);
 
     try {
-      this.proc.stdin.write(`${next.text}\n`, 'utf8');
+      this.proc.stdin.write(`${next.payload}\n`, 'utf8');
     } catch (err) {
       this.handleProcessFailure(
         err instanceof Error ? err : new Error(String(err)),
@@ -424,6 +460,30 @@ export async function analyzeWithSudachi(text: string): Promise<SudachiRawToken[
     return await manager.analyze(text);
   } catch {
     return null;
+  }
+}
+
+export async function analyzeBatchWithSudachi(
+  texts: string[],
+): Promise<SudachiRawToken[][] | null> {
+  if (!manager.isConfigured()) {
+    return null;
+  }
+  try {
+    return await manager.analyzeBatch(texts);
+  } catch {
+    return null;
+  }
+}
+
+export async function warmupSudachi(): Promise<void> {
+  if (!manager.isConfigured() || manager.isRunning()) {
+    return;
+  }
+  try {
+    await manager.analyze('あ');
+  } catch {
+    // ウォームアップ失敗時はフォールバックに任せて無視
   }
 }
 

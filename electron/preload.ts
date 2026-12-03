@@ -45,7 +45,8 @@ const api: AozoraApi = {
   saveAiSettings: (req: SaveAiSettingsRequest) => ipcRenderer.invoke('ai:saveSettings', req),
   checkLocalAi: (baseUrl?: string, apiKeyOverride?: string) =>
     ipcRenderer.invoke('ai:checkLocal', baseUrl, apiKeyOverride),
-  runAutoCast: (doc: AozoraDocument) => ipcRenderer.invoke('ai:autoCast', doc),
+  runAutoCast: (doc: AozoraDocument, targetLang?: string) =>
+    ipcRenderer.invoke('ai:autoCast', doc, targetLang),
   runTranslateDocument: (req: TranslateDocumentRequest) => ipcRenderer.invoke('ai:translate', req),
   cancelAiTask: () => ipcRenderer.invoke('ai:cancel'),
   onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => {
@@ -123,6 +124,22 @@ const api: AozoraApi = {
   },
   listSystemFonts: () => ipcRenderer.invoke('app:listSystemFonts'),
   getSudachiStatus: () => ipcRenderer.invoke('sudachi:status'),
+  getMorphemeEnginesStatus: () => ipcRenderer.invoke('morpheme:status'),
+  setMorphemeEngine: (engine) => ipcRenderer.invoke('morpheme:setEngine', engine),
+  installMorphemeEngine: (engine) => ipcRenderer.invoke('morpheme:install', engine),
+  cancelMorphemeInstall: () => ipcRenderer.invoke('morpheme:cancelInstall'),
+  onMorphemeDownloadProgress: (listener) => {
+    const handler = (
+      _ipcEvent: Electron.IpcRendererEvent,
+      progress: import('../src/shared/types').MorphemeDownloadProgress,
+    ) => {
+      listener(progress);
+    };
+    ipcRenderer.on('morpheme:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('morpheme:progress', handler);
+    };
+  },
   downloadSudachiFullDict: () => ipcRenderer.invoke('sudachi:downloadFull'),
   cancelSudachiDownload: () => ipcRenderer.invoke('sudachi:cancelDownload'),
   onSudachiProgress: (listener) => {

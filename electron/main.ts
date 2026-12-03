@@ -1,6 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type MenuItemConstructorOptions } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  screen,
+  shell,
+  type MenuItemConstructorOptions,
+} from 'electron';
 import { parseAozoraPlainText } from '../src/shared/aozoraParser';
 import { isUiLocale, MENU_MESSAGES, type UiLocale } from '../src/shared/locales';
 import { BUILTIN_DEMO_TEXT } from '../src/shared/samples';
@@ -12,6 +21,7 @@ import type {
   AozoraWorksByAuthorQuery,
   ExportAudiobookRequest,
   ExportBookRequest,
+  MorphemeEnginePreference,
   SaveAiSettingsRequest,
   SavedBookProject,
   SynthesizeRequest,
@@ -43,13 +53,27 @@ import {
   loadLibraryBook,
   saveLibraryBook,
 } from './services/libraryService';
-import { analyzeMorphemesBatch, clearMorphemeCache } from './services/morphemeService';
+import {
+  cancelExtraMorphemeInstall,
+  getExtraMorphemeEngineStatuses,
+  initExtraMorphemeEngines,
+  installExtraMorphemeEngine,
+  shutdownExtraMorphemeEngines,
+  warmupExtraMorphemeEngine,
+} from './services/extraMorphemeEngines';
+import {
+  analyzeMorphemesBatch,
+  clearMorphemeCache,
+  getPreferredMorphemeEngine,
+  setPreferredMorphemeEngine,
+} from './services/morphemeService';
 import {
   cancelSudachiDownload,
   downloadSudachiFullDictionary,
   getSudachiStatus,
   initSudachiPaths,
   shutdownSudachi,
+  warmupSudachi,
 } from './services/sudachiService';
 import {
   getPublicAiSettings,
@@ -87,30 +111,87 @@ function isThemeId(value: unknown): value is ThemeId {
   return value === 'default' || value === 'black' || value === 'pink';
 }
 
+interface SavedWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
+interface UiPrefs {
+  zoomPercent?: number;
+  windowBounds?: SavedWindowBounds;
+  morphemeEngine?: MorphemeEnginePreference;
+}
+
 function getUiPrefsPath(): string {
   return path.join(app.getPath('userData'), 'ui-prefs.json');
 }
 
-function loadSavedZoomPercent(): number {
+function loadUiPrefs(): UiPrefs {
   try {
     const raw = fs.readFileSync(getUiPrefsPath(), 'utf8');
-    const parsed = JSON.parse(raw) as { zoomPercent?: unknown };
-    if (typeof parsed.zoomPercent === 'number' && Number.isFinite(parsed.zoomPercent)) {
-      const snapped = Math.round(parsed.zoomPercent / ZOOM_STEP_PERCENT) * ZOOM_STEP_PERCENT;
-      return Math.min(MAX_ZOOM_PERCENT, Math.max(MIN_ZOOM_PERCENT, snapped));
-    }
+    return (JSON.parse(raw) as UiPrefs) ?? {};
   } catch {
-    // 初回起動時はデフォルト 100%
+    return {};
+  }
+}
+
+function saveUiPrefs(patch: Partial<UiPrefs>) {
+  try {
+    const current = loadUiPrefs();
+    const next: UiPrefs = { ...current, ...patch };
+    fs.writeFileSync(getUiPrefsPath(), JSON.stringify(next, null, 2), 'utf8');
+  } catch {
+    // 保存失敗は無視
+  }
+}
+
+function loadSavedZoomPercent(): number {
+  const parsed = loadUiPrefs();
+  if (typeof parsed.zoomPercent === 'number' && Number.isFinite(parsed.zoomPercent)) {
+    const snapped = Math.round(parsed.zoomPercent / ZOOM_STEP_PERCENT) * ZOOM_STEP_PERCENT;
+    return Math.min(MAX_ZOOM_PERCENT, Math.max(MIN_ZOOM_PERCENT, snapped));
   }
   return 100;
 }
 
 function saveZoomPercent(zoomPercent: number) {
-  try {
-    fs.writeFileSync(getUiPrefsPath(), JSON.stringify({ zoomPercent }, null, 2), 'utf8');
-  } catch {
-    // 保存失敗は無視
+  saveUiPrefs({ zoomPercent });
+}
+
+function resolveInitialWindowBounds(): SavedWindowBounds {
+  const saved = loadUiPrefs().windowBounds;
+  const width =
+    typeof saved?.width === 'number' && Number.isFinite(saved.width)
+      ? Math.max(1024, Math.round(saved.width))
+      : 1380;
+  const height =
+    typeof saved?.height === 'number' && Number.isFinite(saved.height)
+      ? Math.max(680, Math.round(saved.height))
+      : 880;
+  const isMaximized = Boolean(saved?.isMaximized);
+
+  if (
+    typeof saved?.x === 'number' &&
+    typeof saved?.y === 'number' &&
+    Number.isFinite(saved.x) &&
+    Number.isFinite(saved.y)
+  ) {
+    // 接続中のいずれかのディスプレイの作業領域内にウィンドウ上部が収まるか確認
+    const visible = screen.getAllDisplays().some((d) => {
+      const wa = d.workArea;
+      const right = saved.x! + width;
+      const top = saved.y!;
+      return right > wa.x + 80 && saved.x! < wa.x + wa.width - 80 && top >= wa.y - 20 && top < wa.y + wa.height - 60;
+    });
+    if (visible) {
+      return { x: Math.round(saved.x), y: Math.round(saved.y), width, height, isMaximized };
+    }
   }
+
+  return { width, height, isMaximized };
 }
 
 function applyZoomPercent(nextPercent: number) {
@@ -125,9 +206,13 @@ function applyZoomPercent(nextPercent: number) {
 
 function createWindow() {
   const iconPath = path.join(__dirname, '../build/icon.png');
+  const initialBounds = resolveInitialWindowBounds();
   mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 880,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    ...(typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number'
+      ? { x: initialBounds.x, y: initialBounds.y }
+      : {}),
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#020617',
@@ -138,6 +223,45 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+
+  if (initialBounds.isMaximized) {
+    mainWindow.maximize();
+  }
+
+  let boundsSaveTimer: NodeJS.Timeout | null = null;
+  const persistWindowBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
+    const isMaximized = mainWindow.isMaximized();
+    const b = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+    saveUiPrefs({
+      windowBounds: {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        isMaximized,
+      },
+    });
+  };
+  const schedulePersistBounds = () => {
+    if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = setTimeout(() => {
+      boundsSaveTimer = null;
+      persistWindowBounds();
+    }, 300);
+  };
+
+  mainWindow.on('resize', schedulePersistBounds);
+  mainWindow.on('move', schedulePersistBounds);
+  mainWindow.on('maximize', persistWindowBounds);
+  mainWindow.on('unmaximize', persistWindowBounds);
+  mainWindow.on('close', () => {
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
+    persistWindowBounds();
   });
 
   if (isDev) {
@@ -353,11 +477,16 @@ function registerIpcHandlers() {
     },
   );
 
-  ipcMain.handle('ai:autoCast', async (event, doc: AozoraDocument) => {
+  ipcMain.handle('ai:autoCast', async (event, doc: AozoraDocument, targetLang?: string) => {
     const secrets = await getResolvedAiSecrets(getUserData());
-    return runAutoCast(doc, secrets, (progress) => {
-      event.sender.send('ai:progress', progress);
-    });
+    return runAutoCast(
+      doc,
+      secrets,
+      (progress) => {
+        event.sender.send('ai:progress', progress);
+      },
+      targetLang,
+    );
   });
 
   ipcMain.handle('ai:translate', async (event, req: TranslateDocumentRequest) => {
@@ -444,16 +573,119 @@ function registerIpcHandlers() {
     return analyzeMorphemesBatch(texts);
   });
 
+  const VALID_MORPHEME_ENGINES = new Set<MorphemeEnginePreference>([
+    'sudachi',
+    'vibrato',
+    'lindera',
+    'ginza',
+    'kuromoji',
+  ]);
+
+  const buildAllMorphemeEnginesStatus = () => {
+    const sudachi = getSudachiStatus();
+    const extras = getExtraMorphemeEngineStatuses();
+    const preferred = getPreferredMorphemeEngine();
+    const engines = {
+      sudachi: {
+        id: 'sudachi' as const,
+        available: sudachi.available,
+        running: sudachi.running,
+        hasBinary: sudachi.hasBinary,
+        hasDictionary: sudachi.hasDictionary,
+        canDownload: !sudachi.hasDictionary,
+        dictionaryLabel: `SudachiDict ${sudachi.dictionaryEdition ?? 'full'}`,
+        detailNote:
+          sudachi.hasDictionary && !sudachi.hasBinary
+            ? '辞書は導入済みですが sudachi バイナリが見つかりません（リリース版には自動同梱）。'
+            : undefined,
+      },
+      vibrato: extras.vibrato,
+      lindera: extras.lindera,
+      ginza: extras.ginza,
+      kuromoji: {
+        id: 'kuromoji' as const,
+        available: true,
+        running: true,
+        hasBinary: true,
+        hasDictionary: true,
+        canDownload: false,
+        dictionaryLabel: 'IPADic (Built-in)',
+      },
+    };
+    const activeEngine: MorphemeEnginePreference = engines[preferred]?.available
+      ? preferred
+      : 'kuromoji';
+    return {
+      preferredEngine: preferred,
+      activeEngine,
+      engines,
+    };
+  };
+
+  const buildMorphemeStatus = () => {
+    const base = getSudachiStatus();
+    const all = buildAllMorphemeEnginesStatus();
+    return {
+      ...base,
+      preferredEngine: all.preferredEngine,
+      activeEngine: all.activeEngine,
+    };
+  };
+
   ipcMain.handle('sudachi:status', async () => {
-    return getSudachiStatus();
+    return buildMorphemeStatus();
+  });
+
+  ipcMain.handle('morpheme:status', async () => {
+    return buildAllMorphemeEnginesStatus();
+  });
+
+  ipcMain.handle('morpheme:setEngine', async (_event, engine: MorphemeEnginePreference) => {
+    const next: MorphemeEnginePreference = VALID_MORPHEME_ENGINES.has(engine)
+      ? engine
+      : 'kuromoji';
+    setPreferredMorphemeEngine(next);
+    saveUiPrefs({ morphemeEngine: next });
+    if (next === 'sudachi') {
+      void warmupSudachi();
+    }
+    return buildAllMorphemeEnginesStatus();
+  });
+
+  ipcMain.handle('morpheme:install', async (event, engine: MorphemeEnginePreference) => {
+    if (engine === 'sudachi') {
+      await downloadSudachiFullDictionary(getUserData(), (progress) => {
+        event.sender.send('morpheme:progress', {
+          engine: 'sudachi',
+          phase: progress.phase,
+          percent: progress.percent,
+          message: progress.message,
+        });
+      });
+      clearMorphemeCache();
+      return buildAllMorphemeEnginesStatus();
+    }
+    if (engine === 'vibrato' || engine === 'lindera' || engine === 'ginza') {
+      await installExtraMorphemeEngine(engine, (progress) => {
+        event.sender.send('morpheme:progress', progress);
+      });
+      clearMorphemeCache();
+      return buildAllMorphemeEnginesStatus();
+    }
+    return buildAllMorphemeEnginesStatus();
+  });
+
+  ipcMain.handle('morpheme:cancelInstall', async () => {
+    cancelSudachiDownload();
+    cancelExtraMorphemeInstall();
   });
 
   ipcMain.handle('sudachi:downloadFull', async (event) => {
-    const status = await downloadSudachiFullDictionary(getUserData(), (progress) => {
+    await downloadSudachiFullDictionary(getUserData(), (progress) => {
       event.sender.send('sudachi:progress', progress);
     });
     clearMorphemeCache();
-    return status;
+    return buildMorphemeStatus();
   });
 
   ipcMain.handle('sudachi:cancelDownload', async () => {
@@ -696,11 +928,36 @@ function setupApplicationMenu() {
 }
 
 app.whenReady().then(() => {
-  initSudachiPaths(app.getPath('userData'), app.isPackaged ? process.resourcesPath : undefined);
+  const userDataDir = app.getPath('userData');
+  const resourcesDir = app.isPackaged ? process.resourcesPath : undefined;
+  initSudachiPaths(userDataDir, resourcesDir);
+  initExtraMorphemeEngines(userDataDir, resourcesDir);
+  const savedPrefs = loadUiPrefs();
+  if (
+    savedPrefs.morphemeEngine === 'sudachi' ||
+    savedPrefs.morphemeEngine === 'vibrato' ||
+    savedPrefs.morphemeEngine === 'lindera' ||
+    savedPrefs.morphemeEngine === 'ginza' ||
+    savedPrefs.morphemeEngine === 'kuromoji'
+  ) {
+    setPreferredMorphemeEngine(savedPrefs.morphemeEngine);
+  }
   currentZoomPercent = loadSavedZoomPercent();
   setupApplicationMenu();
   registerIpcHandlers();
   createWindow();
+
+  // ウィンドウ表示直後にバックグラウンドで常駐形態素解析プロセス＆辞書をウォームアップ
+  const initialMorpheme = getPreferredMorphemeEngine();
+  if (initialMorpheme === 'sudachi') {
+    setTimeout(() => {
+      void warmupSudachi();
+    }, 800);
+  } else if (initialMorpheme === 'vibrato' || initialMorpheme === 'lindera') {
+    setTimeout(() => {
+      void warmupExtraMorphemeEngine(initialMorpheme);
+    }, 800);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -711,6 +968,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   shutdownSudachi();
+  shutdownExtraMorphemeEngines();
 });
 
 app.on('window-all-closed', () => {

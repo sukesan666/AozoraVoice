@@ -25,12 +25,14 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { applyDictionary } from '@shared/aozoraParser';
+import { applyPreparedDictionary, prepareDictionary } from '@shared/aozoraParser';
+import { applyDictionaryToMorphemes } from '@shared/morphemeDictionary';
 import {
   FONT_PRESETS,
   resolveBodyCssFontFamily,
   resolveTranslationCssFontFamily,
 } from '@shared/fonts';
+import { getLocalizedCharacterName } from '@shared/ttsEngineLocales';
 import type {
   AozoraDocument,
   CastCharacter,
@@ -70,19 +72,24 @@ interface ScriptEditorProps {
   onOpenExportModal: () => void;
   hasUnsavedChanges: boolean;
   savingLibrary: boolean;
+  loadingDoc?: boolean;
+  morphemeRevision?: number;
   onSaveToLibrary: () => void;
   onOpenHelp: () => void;
 }
 
-const FONT_SIZE_CLASSES: Record<
-  FontSizeId,
-  { chapter: string; body: string; sub: string }
-> = {
-  sm: { chapter: 'text-sm', body: 'text-xs', sub: 'text-[11px]' },
-  base: { chapter: 'text-base', body: 'text-sm', sub: 'text-xs' },
-  lg: { chapter: 'text-lg', body: 'text-base', sub: 'text-sm' },
-  xl: { chapter: 'text-xl', body: 'text-lg', sub: 'text-base' },
+const LEGACY_FONT_SCALE: Record<FontSizeId, number> = {
+  sm: 90,
+  base: 100,
+  lg: 110,
+  xl: 130,
 };
+
+interface FontPxSizes {
+  chapter: number;
+  body: number;
+  sub: number;
+}
 
 const TRANSLATION_LANGS = [
   { code: 'en', label: 'English (EN)' },
@@ -127,6 +134,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   onOpenExportModal,
   hasUnsavedChanges,
   savingLibrary,
+  loadingDoc = false,
+  morphemeRevision = 0,
   onSaveToLibrary,
   onOpenHelp,
 }) => {
@@ -136,7 +145,12 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   const [editingTranslationId, setEditingTranslationId] = useState<string | null>(null);
   const [translationDraft, setTranslationDraft] = useState('');
   const [morphemeMap, setMorphemeMap] = useState<Record<string, MorphemeToken[]>>({});
+  const morphemeMapRef = useRef<Record<string, MorphemeToken[]>>(morphemeMap);
+  morphemeMapRef.current = morphemeMap;
   const [analyzingMorphemes, setAnalyzingMorphemes] = useState(false);
+  const [morphemeProgress, setMorphemeProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
 
   useEffect(() => {
@@ -154,6 +168,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
   const lineRefs = useRef<Record<number, HTMLElement | null>>({});
+  const registerLineRef = React.useCallback((index: number, el: HTMLElement | null) => {
+    lineRefs.current[index] = el;
+  }, []);
   const verticalContainerRef = useRef<HTMLDivElement | null>(null);
 
   // 作品内検索の一致行インデックス一覧（本文・読み・翻訳を対象）
@@ -196,11 +213,30 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     return () => window.removeEventListener('keydown', onFindShortcut);
   }, [document, findOpen]);
 
-  // 作品が切り替わったら作品内検索クエリをクリア
+  // 作品が切り替わったら作品内検索クエリとレンダラー側形態素マップをクリア
+  // （メインプロセス側の10,000文キャッシュは保持されるため再読み込みも高速）
   useEffect(() => {
     setFindQuery('');
     setFindCursor(0);
+    morphemeMapRef.current = {};
+    setMorphemeMap({});
   }, [document?.id]);
+
+  // 形態素解析エンジン切替（Sudachi ↔ kuromoji）時はレンダラー側マップをリセットして即座に再解析
+  useEffect(() => {
+    if (morphemeRevision === 0) return;
+    morphemeMapRef.current = {};
+    setMorphemeMap({});
+  }, [morphemeRevision]);
+
+  const preparedDictionary = React.useMemo(() => prepareDictionary(dictionary), [dictionary]);
+  const matchedLineSet = React.useMemo(() => new Set(matchedLineIndices), [matchedLineIndices]);
+  const characterMap = React.useMemo(
+    () => new Map(characters.map((c) => [c.name, c])),
+    [characters],
+  );
+  const activeFindLineIndex =
+    findOpen && matchedLineIndices.length > 0 ? matchedLineIndices[findCursor] : null;
 
   // 検索クエリ変更時にカーソルをリセットして最初のヒットへスクロール
   useEffect(() => {
@@ -225,36 +261,89 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     });
   };
 
-  // 形態素解析モードが選択されている場合、未解析の行を40行ずつバックグラウンド解析
+  // 題名のローマ字ルビ用形態素解析（日本語UI以外のときのみ実行）
+  useEffect(() => {
+    if (locale === 'ja') return;
+    const title = document?.title?.trim();
+    if (!title || morphemeMapRef.current[document!.title]) {
+      return;
+    }
+    let cancelled = false;
+    void window.aozoraApi
+      .analyzeMorphemesBatch([document!.title])
+      .then((analyzed) => {
+        if (!cancelled && analyzed) {
+          setMorphemeMap((prev) => ({ ...prev, ...analyzed }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [document?.id, document?.title, locale, morphemeRevision]);
+
+  // 形態素解析モードが選択されている場合、未解析の行をバックグラウンドで一括解析
+  // （初回30行で先頭を即座に描画し、以降は60行ずつ解析＋毎チャンクUIへ描画・スクロール時間を譲る）
   useEffect(() => {
     const needMorphemes =
       displaySettings.readingMode !== 'plain' &&
       (displaySettings.showReadingText || displaySettings.writingMode === 'vertical');
     if (!document || !needMorphemes) {
+      setAnalyzingMorphemes(false);
+      setMorphemeProgress(null);
       return;
     }
 
-    const targets = document.lines
-      .map((l) => l.displayText)
-      .filter((txt) => txt.trim().length > 0 && !morphemeMap[txt]);
+    const currentMap = morphemeMapRef.current;
+    const seen = new Set<string>();
+    const targets: string[] = [];
+    for (const l of document.lines) {
+      const txt = l.displayText;
+      if (txt.trim().length > 0 && !currentMap[txt] && !seen.has(txt)) {
+        seen.add(txt);
+        targets.push(txt);
+      }
+    }
 
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      setAnalyzingMorphemes(false);
+      setMorphemeProgress(null);
+      return;
+    }
 
     let cancelled = false;
     setAnalyzingMorphemes(true);
+    setMorphemeProgress({ done: 0, total: targets.length });
+
+    const yieldToBrowser = () =>
+      new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.setTimeout(resolve, 16);
+        });
+      });
 
     void (async () => {
       try {
-        const BATCH = 40;
-        for (let i = 0; i < targets.length; i += BATCH) {
+        let offset = 0;
+        let chunkSize = 30;
+        while (offset < targets.length) {
           if (cancelled) break;
-          const chunk = targets.slice(i, i + BATCH);
+          const chunk = targets.slice(offset, offset + chunkSize);
+          offset += chunk.length;
+          chunkSize = 60;
           const analyzed = await window.aozoraApi.analyzeMorphemesBatch(chunk);
           if (cancelled) break;
           setMorphemeMap((prev) => ({ ...prev, ...analyzed }));
+          setMorphemeProgress({ done: Math.min(offset, targets.length), total: targets.length });
+          if (offset < targets.length) {
+            await yieldToBrowser();
+          }
         }
       } finally {
-        if (!cancelled) setAnalyzingMorphemes(false);
+        if (!cancelled) {
+          setAnalyzingMorphemes(false);
+          setMorphemeProgress(null);
+        }
       }
     })();
 
@@ -266,7 +355,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     displaySettings.readingMode,
     displaySettings.showReadingText,
     displaySettings.writingMode,
-    morphemeMap,
+    morphemeRevision,
   ]);
 
   useEffect(() => {
@@ -281,8 +370,34 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
 
   const bodyCssFont = resolveBodyCssFontFamily(displaySettings);
   const translationCssFont = resolveTranslationCssFontFamily(displaySettings);
-  const sizeClass = FONT_SIZE_CLASSES[displaySettings.fontSize];
+  const fontScale = Math.min(
+    250,
+    Math.max(
+      80,
+      Math.round((displaySettings.fontScale ?? LEGACY_FONT_SCALE[displaySettings.fontSize] ?? 100) / 10) *
+        10,
+    ),
+  );
+  const fontPx = React.useMemo<FontPxSizes>(
+    () => ({
+      chapter: Math.round((16 * fontScale) / 100),
+      body: Math.round((14 * fontScale) / 100),
+      sub: Math.round((12 * fontScale) / 100),
+    }),
+    [fontScale],
+  );
+  const rubyScale = displaySettings.rubyScale ?? 0.78;
   const activeTheme: ThemeId = displaySettings.theme ?? 'default';
+
+  const adjustFontScale = (delta: number) => {
+    const next = Math.min(250, Math.max(80, fontScale + delta));
+    onDisplaySettingsChange({ ...displaySettings, fontScale: next });
+  };
+
+  const adjustRubyScale = (delta: number) => {
+    const next = Math.round(Math.min(1.3, Math.max(0.45, rubyScale + delta)) * 100) / 100;
+    onDisplaySettingsChange({ ...displaySettings, rubyScale: next });
+  };
 
   const themeSwatches: Array<{ id: ThemeId; title: string; dotClass: string }> = [
     { id: 'default', title: 'Default (Navy)', dotClass: 'bg-[#312e81] ring-indigo-300' },
@@ -430,8 +545,28 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             )}
           </button>
           <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <h2 className="truncate text-lg font-bold text-slate-100">{document.title}</h2>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2
+                className={`${
+                  locale !== 'ja' ? 'aozora-title-ruby ' : ''
+                }truncate text-lg font-bold text-slate-100`}
+              >
+                {locale !== 'ja' && morphemeMap[document.title]
+                  ? (
+                      applyDictionaryToMorphemes(morphemeMap[document.title], dictionary) ??
+                      morphemeMap[document.title]
+                    ).map((tok, idx) =>
+                      tok.isSymbol || !tok.romaji ? (
+                        <React.Fragment key={`${idx}-${tok.surface}`}>{tok.surface}</React.Fragment>
+                      ) : (
+                        <ruby key={`${idx}-${tok.surface}`}>
+                          {tok.surface}
+                          <rt>{tok.romaji}</rt>
+                        </ruby>
+                      ),
+                    )
+                  : document.title}
+              </h2>
               <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
                 {document.author}
               </span>
@@ -725,26 +860,42 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             </select>
           </div>
 
-          {/* 文字サイズ */}
-          <div className="inline-flex overflow-hidden rounded-md border border-slate-700 bg-slate-900">
-              {(['sm', 'base', 'lg', 'xl'] as FontSizeId[]).map((sz) => {
-                const active = displaySettings.fontSize === sz;
-                return (
-                  <button
-                    key={sz}
-                    type="button"
-                    onClick={() => onDisplaySettingsChange({ ...displaySettings, fontSize: sz })}
-                    className={`px-2 py-1 text-[11px] font-medium transition ${
-                      active
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-                    }`}
-                  >
-                    {t(`editor.size.${sz}`)}
-                  </button>
-                );
-              })}
-            </div>
+          {/* 本文文字サイズ（80%〜250%、10%刻み） */}
+          <div
+            className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-900"
+            title={
+              locale === 'ja'
+                ? '本文の文字サイズ（80%〜250%・10%刻み / 中央クリックで100%）'
+                : 'Text Size (80%–250% in 10% steps / click % to reset)'
+            }
+          >
+            <span className="border-r border-slate-700/80 px-2 py-1 text-[10px] font-semibold text-slate-400">
+              {locale === 'ja' ? '文字' : 'Text'}
+            </span>
+            <button
+              type="button"
+              onClick={() => adjustFontScale(-10)}
+              disabled={fontScale <= 80}
+              className="px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-35"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={() => onDisplaySettingsChange({ ...displaySettings, fontScale: 100 })}
+              className="min-w-11 px-1.5 py-1 text-center font-mono text-[10px] text-slate-200 transition hover:bg-slate-800"
+            >
+              {fontScale}%
+            </button>
+            <button
+              type="button"
+              onClick={() => adjustFontScale(10)}
+              disabled={fontScale >= 250}
+              className="px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-35"
+            >
+              ＋
+            </button>
+          </div>
 
           {/* 横書き / 縦書き（文庫本モード）切替 */}
           <div className="inline-flex overflow-hidden rounded-md border border-slate-700 bg-slate-900">
@@ -795,6 +946,41 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 </option>
               ))}
             </select>
+            {(displaySettings.readingMode === 'romaji-ruby' ||
+              displaySettings.readingMode === 'furigana') && (
+              <div
+                className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-900 text-[11px]"
+                title={locale === 'ja' ? '読みルビのサイズ調整' : 'Adjust ruby size'}
+              >
+                <span className="px-1.5 text-[10px] text-slate-400">
+                  {locale === 'ja' ? 'ルビ' : 'Ruby'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => adjustRubyScale(-0.05)}
+                  className="px-1.5 py-1 text-slate-300 transition hover:bg-slate-800 hover:text-white"
+                  title="-5%"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDisplaySettingsChange({ ...displaySettings, rubyScale: 0.78 })}
+                  className="min-w-10 px-1 py-1 text-center font-mono text-[10px] text-indigo-200 hover:bg-slate-800"
+                  title={locale === 'ja' ? 'クリックで標準(78%)に戻す' : 'Reset to 78%'}
+                >
+                  {Math.round(rubyScale * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => adjustRubyScale(0.05)}
+                  className="px-1.5 py-1 text-slate-300 transition hover:bg-slate-800 hover:text-white"
+                  title="+5%"
+                >
+                  +
+                </button>
+              </div>
+            )}
             {analyzingMorphemes && (
               <span title={t('editor.analyzing')} className="inline-flex">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
@@ -922,6 +1108,55 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
         </div>
       )}
 
+      {/* 作品読み込み中 / ルビ解析中のプログレスバー */}
+      {(loadingDoc || (analyzingMorphemes && morphemeProgress)) && (
+        <div className="border-b border-indigo-500/30 bg-indigo-950/50 px-6 py-2">
+          {loadingDoc ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs text-indigo-200">
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                  {t('source.loading')}
+                </span>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                <div className="aozora-indeterminate-bar h-full rounded-full bg-indigo-400" />
+              </div>
+            </div>
+          ) : (
+            morphemeProgress && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-indigo-200">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                    {t('editor.analyzing')} ({morphemeProgress.done} / {morphemeProgress.total})
+                  </span>
+                  <span className="font-mono text-indigo-300">
+                    {Math.round(
+                      (morphemeProgress.done / Math.max(1, morphemeProgress.total)) * 100,
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-indigo-400 transition-all duration-150"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (morphemeProgress.done / Math.max(1, morphemeProgress.total)) * 100,
+                        ),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      )}
+
       {/* チャプタージャンプバー */}
       {document.chapters.length > 0 && (
         <div className="flex items-center gap-2 overflow-x-auto border-b border-slate-800/80 bg-slate-900/20 px-6 py-1.5">
@@ -966,15 +1201,15 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             </div>
 
             {/* 本文（縦書き） */}
-            <div className={`space-x-reverse ${sizeClass.body}`}>
+            <div className="space-x-reverse" style={{ fontSize: `${fontPx.body}px` }}>
               {document.lines.map((line) => {
                 const isPlaying = playingIndex === line.index;
-                const isFindActive =
-                  findOpen &&
-                  matchedLineIndices.length > 0 &&
-                  matchedLineIndices[findCursor] === line.index;
-                const isFindMatched = findOpen && matchedLineIndices.includes(line.index);
-                const tokens = morphemeMap[line.displayText];
+                const isFindActive = activeFindLineIndex === line.index;
+                const isFindMatched = findOpen && matchedLineSet.has(line.index);
+                const tokens = applyDictionaryToMorphemes(
+                  morphemeMap[line.displayText],
+                  dictionary,
+                );
                 const useFurigana =
                   displaySettings.readingMode === 'furigana' && Boolean(tokens);
 
@@ -1027,272 +1262,50 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
         <div className="flex-1 overflow-y-auto px-6 py-4">
         <div
           className="mx-auto max-w-4xl space-y-2.5"
-          style={{ fontFamily: bodyCssFont }}
+          style={
+            {
+              fontFamily: bodyCssFont,
+              '--aozora-ruby-scale': String(rubyScale),
+            } as React.CSSProperties
+          }
         >
           {document.lines.map((line) => {
-            const isPlaying = playingIndex === line.index;
-            const isSynthesizing = synthesizingIndex === line.index;
-            const baseReading = line.customReadingText ?? line.readingText;
-            const effectiveReading = applyDictionary(baseReading, dictionary);
-            const hasReadingDiff = effectiveReading !== line.displayText;
             const isEditingReading = editingReadingId === line.id;
             const isEditingTranslation = editingTranslationId === line.id;
-            const translationText = line.translations?.[displaySettings.translationLang] ?? '';
-            const isFindActive =
-              findOpen &&
-              matchedLineIndices.length > 0 &&
-              matchedLineIndices[findCursor] === line.index;
-            const isFindMatched = findOpen && matchedLineIndices.includes(line.index);
-
             return (
-              <div
+              <ScriptLineCard
                 key={line.id}
-                ref={(el) => {
-                  lineRefs.current[line.index] = el;
-                }}
-                className={`group rounded-xl border p-3.5 transition ${
-                  isPlaying
-                    ? 'border-indigo-500 bg-indigo-950/40 shadow-md shadow-indigo-950/40'
-                    : isFindActive
-                      ? 'border-amber-400 bg-amber-950/30 ring-1 ring-amber-400/60'
-                      : isFindMatched
-                        ? 'border-amber-500/40 bg-amber-950/15'
-                        : line.type === 'chapter'
-                          ? 'border-slate-700/80 bg-slate-900/80'
-                          : 'border-slate-800/80 bg-slate-900/40 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  {/* 再生ボタン列 */}
-                  <div className="flex flex-col items-center gap-1 pt-0.5 font-sans">
-                    <button
-                      type="button"
-                      onClick={() => onPlaySingleLine(line.index)}
-                      disabled={isSynthesizing}
-                      className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-                        isPlaying
-                          ? 'bg-indigo-500 text-white'
-                          : 'bg-slate-800 text-slate-300 hover:bg-indigo-600 hover:text-white'
-                      }`}
-                      title="この1行だけ試し聞き"
-                    >
-                      {isSynthesizing ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : isPlaying ? (
-                        <Volume2 className="h-4 w-4" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5 fill-current" />
-                      )}
-                    </button>
-                    <span className="font-mono text-[10px] text-slate-500">{line.index + 1}</span>
-                  </div>
-
-                  {/* 本文・読み・翻訳（3段カード） */}
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2 font-sans">
-                      {line.type === 'dialogue' && characters.length > 0 ? (
-                        <select
-                          value={line.character}
-                          onChange={(e) => onUpdateLineCharacter(line.id, e.target.value)}
-                          className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 focus:outline-none"
-                          title="このセリフの話者を変更"
-                        >
-                          <option value="セリフ" className="bg-slate-900 text-slate-200">
-                            セリフ（未割当）
-                          </option>
-                          {!characters.some((c) => c.name === line.character) &&
-                            line.character !== 'セリフ' && (
-                              <option value={line.character} className="bg-slate-900 text-amber-200">
-                                {line.character}
-                              </option>
-                            )}
-                          {characters.map((ch) => (
-                            <option
-                              key={ch.name}
-                              value={ch.name}
-                              className="bg-slate-900 text-amber-200"
-                            >
-                              {ch.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <LineTypeBadge type={line.type} character={line.character} />
-                      )}
-                      {line.customReadingText && (
-                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                          {t('editor.readingEdited')}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onStartContinuous(line.index)}
-                        className="ml-auto text-[11px] text-slate-500 opacity-0 transition hover:text-indigo-300 group-hover:opacity-100"
-                      >
-                        {t('editor.playFromHere')}
-                      </button>
-                    </div>
-
-                    {/* 1段目：本文（字幕・表示用） */}
-                    {displaySettings.showDisplayText && (
-                      <p
-                        className={`leading-relaxed ${
-                          line.type === 'chapter'
-                            ? `${sizeClass.chapter} font-bold text-indigo-200`
-                            : line.type === 'dialogue'
-                              ? `${sizeClass.body} text-amber-100`
-                              : `${sizeClass.body} text-slate-100`
-                        }`}
-                      >
-                        {line.displayText}
-                      </p>
-                    )}
-
-                    {/* 2段目：読み（音声合成用・編集可能） */}
-                    {displaySettings.showReadingText &&
-                      (isEditingReading ? (
-                        <div className="space-y-1.5 pt-1 font-sans">
-                          <textarea
-                            value={readingDraft}
-                            onChange={(e) => setReadingDraft(e.target.value)}
-                            rows={2}
-                            className="w-full rounded-lg border border-indigo-500/60 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
-                            autoFocus
-                          />
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => commitReadingEdit(line)}
-                              className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
-                            >
-                              {t('editor.save')}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingReadingId(null)}
-                              className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
-                            >
-                              {t('editor.cancel')}
-                            </button>
-                            {line.customReadingText && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onUpdateLineReading(line.id, undefined);
-                                  setEditingReadingId(null);
-                                }}
-                                className="ml-auto inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
-                              >
-                                <RotateCcw className="h-3 w-3" />
-                                {t('editor.resetRuby')}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5">
-                          <div className="min-w-0 flex-1">
-                            {displaySettings.readingMode === 'plain' ? (
-                              <p className={`leading-relaxed text-slate-400 ${sizeClass.sub}`}>
-                                <span className="mr-1.5 font-sans text-[10px] font-semibold text-slate-500">
-                                  {t('editor.readingPrefix')}
-                                </span>
-                                <span
-                                  className={
-                                    hasReadingDiff ? 'text-indigo-300/90' : 'text-slate-400'
-                                  }
-                                >
-                                  {effectiveReading}
-                                </span>
-                              </p>
-                            ) : (
-                              <MorphemeReadingView
-                                mode={displaySettings.readingMode}
-                                tokens={morphemeMap[line.displayText]}
-                                fallbackText={effectiveReading}
-                                sizeClass={sizeClass.body}
-                              />
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => startReadingEdit(line)}
-                            className="shrink-0 rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
-                            title="この行の音声読み上げテキストを修正"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-
-                    {/* 3段目：翻訳（多言語対訳・編集可能） */}
-                    {displaySettings.showTranslation &&
-                      (isEditingTranslation ? (
-                        <div className="space-y-1.5 pt-1 font-sans">
-                          <textarea
-                            value={translationDraft}
-                            onChange={(e) => setTranslationDraft(e.target.value)}
-                            rows={2}
-                            placeholder={`翻訳文 (${displaySettings.translationLang.toUpperCase()}) を入力...`}
-                            style={{ fontFamily: translationCssFont }}
-                            className={`w-full rounded-lg border border-sky-500/60 bg-slate-950 px-2.5 py-1.5 text-slate-100 focus:outline-none ${sizeClass.body}`}
-                            autoFocus
-                          />
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => commitTranslationEdit(line)}
-                              className="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
-                            >
-                              {t('editor.save')}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingTranslationId(null)}
-                              className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
-                            >
-                              {t('editor.cancel')}
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-start justify-between gap-2 rounded-lg border border-sky-500/15 bg-sky-950/20 px-2.5 py-1.5">
-                          <p
-                            style={{ fontFamily: translationCssFont }}
-                            className={`leading-relaxed ${
-                              translationText
-                                ? line.type === 'chapter'
-                                  ? `${sizeClass.chapter} font-bold`
-                                  : sizeClass.body
-                                : sizeClass.sub
-                            }`}
-                          >
-                            <span className="mr-1.5 font-sans text-[10px] font-semibold text-sky-400">
-                              {t('editor.translationPrefix', {
-                                lang: displaySettings.translationLang.toUpperCase(),
-                              })}
-                            </span>
-                            {translationText ? (
-                              <span className="text-sky-100">{translationText}</span>
-                            ) : (
-                              <span className="font-sans italic text-slate-500">
-                                {t('editor.untranslated')}
-                              </span>
-                            )}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => startTranslationEdit(line)}
-                            className="shrink-0 rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-sky-200"
-                            title="この行の翻訳を編集"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                  </div>
-                </div>
-              </div>
+                line={line}
+                dictionary={dictionary}
+                preparedDictionary={preparedDictionary}
+                tokens={morphemeMap[line.displayText]}
+                characters={characters}
+                characterEntry={characterMap.get(line.character)}
+                displaySettings={displaySettings}
+                fontPx={fontPx}
+                translationCssFont={translationCssFont}
+                isPlaying={playingIndex === line.index}
+                isSynthesizing={synthesizingIndex === line.index}
+                isFindActive={activeFindLineIndex === line.index}
+                isFindMatched={findOpen && matchedLineSet.has(line.index)}
+                isEditingReading={isEditingReading}
+                readingDraft={isEditingReading ? readingDraft : ''}
+                isEditingTranslation={isEditingTranslation}
+                translationDraft={isEditingTranslation ? translationDraft : ''}
+                registerLineRef={registerLineRef}
+                onPlaySingleLine={onPlaySingleLine}
+                onStartContinuous={onStartContinuous}
+                onUpdateLineCharacter={onUpdateLineCharacter}
+                onUpdateLineReading={onUpdateLineReading}
+                onStartReadingEdit={startReadingEdit}
+                onChangeReadingDraft={setReadingDraft}
+                onCommitReadingEdit={commitReadingEdit}
+                onCancelReadingEdit={() => setEditingReadingId(null)}
+                onStartTranslationEdit={startTranslationEdit}
+                onChangeTranslationDraft={setTranslationDraft}
+                onCommitTranslationEdit={commitTranslationEdit}
+                onCancelTranslationEdit={() => setEditingTranslationId(null)}
+              />
             );
           })}
         </div>
@@ -1302,12 +1315,366 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   );
 };
 
-const MorphemeReadingView: React.FC<{
+interface ScriptLineCardProps {
+  line: ScriptLine;
+  dictionary: DictionaryEntry[];
+  preparedDictionary: DictionaryEntry[];
+  tokens?: MorphemeToken[];
+  characters: CastCharacter[];
+  characterEntry?: CastCharacter;
+  displaySettings: DisplaySettings;
+  fontPx: FontPxSizes;
+  translationCssFont: string;
+  isPlaying: boolean;
+  isSynthesizing: boolean;
+  isFindActive: boolean;
+  isFindMatched: boolean;
+  isEditingReading: boolean;
+  readingDraft: string;
+  isEditingTranslation: boolean;
+  translationDraft: string;
+  registerLineRef: (index: number, el: HTMLElement | null) => void;
+  onPlaySingleLine: (index: number) => void;
+  onStartContinuous: (index: number) => void;
+  onUpdateLineCharacter: (lineId: string, character: string) => void;
+  onUpdateLineReading: (lineId: string, customReading: string | undefined) => void;
+  onStartReadingEdit: (line: ScriptLine) => void;
+  onChangeReadingDraft: (v: string) => void;
+  onCommitReadingEdit: (line: ScriptLine) => void;
+  onCancelReadingEdit: () => void;
+  onStartTranslationEdit: (line: ScriptLine) => void;
+  onChangeTranslationDraft: (v: string) => void;
+  onCommitTranslationEdit: (line: ScriptLine) => void;
+  onCancelTranslationEdit: () => void;
+}
+
+const ScriptLineCard = React.memo<ScriptLineCardProps>(
+  ({
+    line,
+    dictionary,
+    preparedDictionary,
+    tokens,
+    characters,
+    characterEntry,
+    displaySettings,
+    fontPx,
+    translationCssFont,
+    isPlaying,
+    isSynthesizing,
+    isFindActive,
+    isFindMatched,
+    isEditingReading,
+    readingDraft,
+    isEditingTranslation,
+    translationDraft,
+    registerLineRef,
+    onPlaySingleLine,
+    onStartContinuous,
+    onUpdateLineCharacter,
+    onUpdateLineReading,
+    onStartReadingEdit,
+    onChangeReadingDraft,
+    onCommitReadingEdit,
+    onCancelReadingEdit,
+    onStartTranslationEdit,
+    onChangeTranslationDraft,
+    onCommitTranslationEdit,
+    onCancelTranslationEdit,
+  }) => {
+    const { locale, t } = useI18n();
+    const baseReading = line.customReadingText ?? line.readingText;
+    const effectiveReading = applyPreparedDictionary(baseReading, preparedDictionary);
+    const effectiveTokens = applyDictionaryToMorphemes(tokens, dictionary);
+    const hasReadingDiff = effectiveReading !== line.displayText;
+    const translationText = line.translations?.[displaySettings.translationLang] ?? '';
+
+    return (
+      <div
+        ref={(el) => registerLineRef(line.index, el)}
+        className={`aozora-script-card group rounded-xl border p-3.5 transition ${
+          isPlaying
+            ? 'border-indigo-500 bg-indigo-950/40 shadow-md shadow-indigo-950/40'
+            : isFindActive
+              ? 'border-amber-400 bg-amber-950/30 ring-1 ring-amber-400/60'
+              : isFindMatched
+                ? 'border-amber-500/40 bg-amber-950/15'
+                : line.type === 'chapter'
+                  ? 'border-slate-700/80 bg-slate-900/80'
+                  : 'border-slate-800/80 bg-slate-900/40 hover:border-slate-700'
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          {/* 再生ボタン列 */}
+          <div className="flex flex-col items-center gap-1 pt-0.5 font-sans">
+            <button
+              type="button"
+              onClick={() => onPlaySingleLine(line.index)}
+              disabled={isSynthesizing}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                isPlaying
+                  ? 'bg-indigo-500 text-white'
+                  : 'bg-slate-800 text-slate-300 hover:bg-indigo-600 hover:text-white'
+              }`}
+              title="この1行だけ試し聞き"
+            >
+              {isSynthesizing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isPlaying ? (
+                <Volume2 className="h-4 w-4" />
+              ) : (
+                <Play className="h-3.5 w-3.5 fill-current" />
+              )}
+            </button>
+            <span className="font-mono text-[10px] text-slate-500">{line.index + 1}</span>
+          </div>
+
+          {/* 本文・読み・翻訳（3段カード） */}
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="flex flex-wrap items-center gap-2 font-sans">
+              {line.type === 'dialogue' && characters.length > 0 ? (
+                <select
+                  value={line.character}
+                  onChange={(e) => onUpdateLineCharacter(line.id, e.target.value)}
+                  className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 focus:outline-none"
+                  title={locale === 'ja' ? 'このセリフの話者を変更' : 'Change speaker'}
+                >
+                  <option value="セリフ" className="bg-slate-900 text-slate-200">
+                    {locale === 'ja' ? 'セリフ（未割当）' : 'Dialogue (Unassigned)'}
+                  </option>
+                  {!characterEntry && line.character !== 'セリフ' && (
+                    <option value={line.character} className="bg-slate-900 text-amber-200">
+                      {getLocalizedCharacterName(undefined, line.character, locale)}
+                    </option>
+                  )}
+                  {characters.map((ch) => (
+                    <option
+                      key={ch.name}
+                      value={ch.name}
+                      className="bg-slate-900 text-amber-200"
+                    >
+                      {getLocalizedCharacterName(ch, ch.name, locale)}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <LineTypeBadge
+                  type={line.type}
+                  character={
+                    line.character === 'セリフ' && locale !== 'ja'
+                      ? 'Dialogue'
+                      : getLocalizedCharacterName(characterEntry, line.character, locale)
+                  }
+                />
+              )}
+              {line.customReadingText && (
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                  {t('editor.readingEdited')}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => onStartContinuous(line.index)}
+                className="ml-auto text-[11px] text-slate-500 opacity-0 transition hover:text-indigo-300 group-hover:opacity-100"
+              >
+                {t('editor.playFromHere')}
+              </button>
+            </div>
+
+            {/* 1段目：本文（字幕・表示用） */}
+            {displaySettings.showDisplayText && (
+              <p
+                style={{
+                  fontSize: `${line.type === 'chapter' ? fontPx.chapter : fontPx.body}px`,
+                }}
+                className={`leading-relaxed ${
+                  line.type === 'chapter'
+                    ? 'font-bold text-indigo-200'
+                    : line.type === 'dialogue'
+                      ? 'text-amber-100'
+                      : 'text-slate-100'
+                }`}
+              >
+                {line.displayText}
+              </p>
+            )}
+
+            {/* 2段目：読み（音声合成用・編集可能） */}
+            {displaySettings.showReadingText &&
+              (isEditingReading ? (
+                <div className="space-y-1.5 pt-1 font-sans">
+                  <textarea
+                    value={readingDraft}
+                    onChange={(e) => onChangeReadingDraft(e.target.value)}
+                    rows={2}
+                    className="w-full rounded-lg border border-indigo-500/60 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
+                    autoFocus
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onCommitReadingEdit(line)}
+                      className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                    >
+                      {t('editor.save')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCancelReadingEdit}
+                      className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+                    >
+                      {t('editor.cancel')}
+                    </button>
+                    {line.customReadingText && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUpdateLineReading(line.id, undefined);
+                          onCancelReadingEdit();
+                        }}
+                        className="ml-auto inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {t('editor.resetRuby')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-start justify-between gap-2 rounded-lg bg-slate-950/60 px-2.5 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    {displaySettings.readingMode === 'plain' ? (
+                      <p
+                        className="leading-relaxed text-slate-400"
+                        style={{ fontSize: `${fontPx.sub}px` }}
+                      >
+                        <span className="mr-1.5 font-sans text-[10px] font-semibold text-slate-500">
+                          {t('editor.readingPrefix')}
+                        </span>
+                        <span className={hasReadingDiff ? 'text-indigo-300/90' : 'text-slate-400'}>
+                          {effectiveReading}
+                        </span>
+                      </p>
+                    ) : (
+                      <MorphemeReadingView
+                        mode={displaySettings.readingMode}
+                        tokens={effectiveTokens}
+                        fallbackText={effectiveReading}
+                        fontSizePx={fontPx.body}
+                      />
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onStartReadingEdit(line)}
+                    className="shrink-0 rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
+                    title="この行の音声読み上げテキストを修正"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+
+            {/* 3段目：翻訳（多言語対訳・編集可能） */}
+            {displaySettings.showTranslation &&
+              (isEditingTranslation ? (
+                <div className="space-y-1.5 pt-1 font-sans">
+                  <textarea
+                    value={translationDraft}
+                    onChange={(e) => onChangeTranslationDraft(e.target.value)}
+                    rows={2}
+                    placeholder={`翻訳文 (${displaySettings.translationLang.toUpperCase()}) を入力...`}
+                    style={{ fontFamily: translationCssFont, fontSize: `${fontPx.body}px` }}
+                    className="w-full rounded-lg border border-sky-500/60 bg-slate-950 px-2.5 py-1.5 text-slate-100 focus:outline-none"
+                    autoFocus
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onCommitTranslationEdit(line)}
+                      className="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+                    >
+                      {t('editor.save')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCancelTranslationEdit}
+                      className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+                    >
+                      {t('editor.cancel')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-start justify-between gap-2 rounded-lg border border-sky-500/15 bg-sky-950/20 px-2.5 py-1.5">
+                  <p
+                    style={{
+                      fontFamily: translationCssFont,
+                      fontSize: `${
+                        translationText
+                          ? line.type === 'chapter'
+                            ? fontPx.chapter
+                            : fontPx.body
+                          : fontPx.sub
+                      }px`,
+                    }}
+                    className={`leading-relaxed ${
+                      translationText && line.type === 'chapter' ? 'font-bold' : ''
+                    }`}
+                  >
+                    <span className="mr-1.5 font-sans text-[10px] font-semibold text-sky-400">
+                      {t('editor.translationPrefix', {
+                        lang: displaySettings.translationLang.toUpperCase(),
+                      })}
+                    </span>
+                    {translationText ? (
+                      <span className="text-sky-100">{translationText}</span>
+                    ) : (
+                      <span className="font-sans italic text-slate-500">
+                        {t('editor.untranslated')}
+                      </span>
+                    )}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onStartTranslationEdit(line)}
+                    className="shrink-0 rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-sky-200"
+                    title="この行の翻訳を編集"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+          </div>
+        </div>
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.line === next.line &&
+    prev.dictionary === next.dictionary &&
+    prev.preparedDictionary === next.preparedDictionary &&
+    prev.tokens === next.tokens &&
+    prev.characters === next.characters &&
+    prev.characterEntry === next.characterEntry &&
+    prev.displaySettings === next.displaySettings &&
+    prev.fontPx === next.fontPx &&
+    prev.translationCssFont === next.translationCssFont &&
+    prev.isPlaying === next.isPlaying &&
+    prev.isSynthesizing === next.isSynthesizing &&
+    prev.isFindActive === next.isFindActive &&
+    prev.isFindMatched === next.isFindMatched &&
+    prev.isEditingReading === next.isEditingReading &&
+    prev.readingDraft === next.readingDraft &&
+    prev.isEditingTranslation === next.isEditingTranslation &&
+    prev.translationDraft === next.translationDraft,
+);
+
+const MorphemeReadingView = React.memo<{
   mode: Exclude<ReadingDisplayMode, 'plain'>;
   tokens?: MorphemeToken[];
   fallbackText: string;
-  sizeClass: string;
-}> = ({ mode, tokens, fallbackText, sizeClass }) => {
+  fontSizePx: number;
+}>(({ mode, tokens, fallbackText, fontSizePx }) => {
   const { t } = useI18n();
   if (!tokens) {
     return (
@@ -1324,7 +1691,10 @@ const MorphemeReadingView: React.FC<{
       .replace(/\s+([、。！？,.!?」』）)])/g, '$1')
       .replace(/([「『（(])\s+/g, '$1');
     return (
-      <p className={`font-sans leading-relaxed text-indigo-200 ${sizeClass}`}>
+      <p
+        className="font-sans leading-relaxed text-indigo-200"
+        style={{ fontSize: `${fontSizePx}px` }}
+      >
         <span className="mr-1.5 text-[10px] font-semibold text-slate-500">Romaji:</span>
         {romajiSentence}
       </p>
@@ -1333,7 +1703,10 @@ const MorphemeReadingView: React.FC<{
 
   if (mode === 'furigana') {
     return (
-      <p className={`aozora-ruby-line aozora-ruby-furigana text-slate-200 ${sizeClass}`}>
+      <p
+        className="aozora-ruby-line aozora-ruby-furigana text-slate-200"
+        style={{ fontSize: `${fontSizePx}px` }}
+      >
         {tokens.map((t, idx) =>
           t.hasKanji && t.hiragana && t.hiragana !== t.surface ? (
             <ruby key={`${idx}-${t.surface}`}>
@@ -1350,7 +1723,10 @@ const MorphemeReadingView: React.FC<{
 
   // romaji-ruby（Fun Japanese 風：各単語の上にヘボン式ローマ字ルビ）
   return (
-    <p className={`aozora-ruby-line aozora-ruby-romaji text-slate-100 ${sizeClass}`}>
+    <p
+      className="aozora-ruby-line aozora-ruby-romaji text-slate-100"
+      style={{ fontSize: `${fontSizePx}px` }}
+    >
       {tokens.map((t, idx) =>
         t.isSymbol || !t.romaji ? (
           <React.Fragment key={`${idx}-${t.surface}`}>{t.surface}</React.Fragment>
@@ -1363,7 +1739,7 @@ const MorphemeReadingView: React.FC<{
       )}
     </p>
   );
-};
+});
 
 const TogglePill: React.FC<{ label: string; active: boolean; onClick: () => void }> = ({
   label,

@@ -61,6 +61,15 @@ describe('sudachiService', () => {
       expect(r3[0].surface).toBe('夏目漱石');
       expect(mgr.isRunning()).toBe(true);
 
+      // 複数行を1回の送受信で一括解析でき、空行も正しく保持されること
+      const batch = await mgr.analyzeBatch(['メロス', '', '走れ', '   ', '銀河鉄道']);
+      expect(batch).toHaveLength(5);
+      expect(batch[0][0].surface).toBe('メロス');
+      expect(batch[1]).toEqual([]);
+      expect(batch[2][0].surface).toBe('走れ');
+      expect(batch[3]).toEqual([]);
+      expect(batch[4][0].surface).toBe('銀河鉄道');
+
       // 異常終了しても次のリクエストで自動再起動して復旧すること
       await expect(mgr.analyze('__CRASH__')).rejects.toThrow();
       const recovered = await mgr.analyze('太宰治');

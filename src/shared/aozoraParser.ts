@@ -37,19 +37,35 @@ export function parseAozoraInlineText(raw: string): ParsedPair {
 }
 
 /**
+ * 読み辞書を事前フィルタ＆長さ降順ソートして再利用可能にする
+ */
+export function prepareDictionary(entries: DictionaryEntry[]): DictionaryEntry[] {
+  if (!entries.length) return [];
+  return [...entries]
+    .filter((e) => e.surface.trim().length > 0 && e.reading.trim().length > 0)
+    .sort((a, b) => b.surface.length - a.surface.length);
+}
+
+/**
+ * 事前ソート済みの読み辞書を適用する（毎行のソートコストを回避）
+ */
+export function applyPreparedDictionary(text: string, prepared: DictionaryEntry[]): string {
+  if (!prepared.length) return text;
+  let result = text;
+  for (const entry of prepared) {
+    if (result.includes(entry.surface)) {
+      result = result.split(entry.surface).join(entry.reading);
+    }
+  }
+  return result;
+}
+
+/**
  * 読み辞書を適用する（長い表記を優先して置換）
  */
 export function applyDictionary(text: string, entries: DictionaryEntry[]): string {
   if (!entries.length) return text;
-  const sorted = [...entries]
-    .filter((e) => e.surface.trim().length > 0 && e.reading.trim().length > 0)
-    .sort((a, b) => b.surface.length - a.surface.length);
-
-  let result = text;
-  for (const entry of sorted) {
-    result = result.split(entry.surface).join(entry.reading);
-  }
-  return result;
+  return applyPreparedDictionary(text, prepareDictionary(entries));
 }
 
 /**

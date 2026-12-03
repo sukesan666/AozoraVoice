@@ -10,6 +10,16 @@ import type {
 } from '../../src/shared/types';
 
 import { checkEdgeTts, getEdgeTtsVoices, synthesizeEdgeTts } from './edgeTtsService';
+import { checkGoogleTts, getGoogleTtsVoices, synthesizeGoogleTts } from './googleTtsService';
+
+const VOICEGER_FALLBACK_VOICES: TtsVoiceOption[] = [
+  { id: 'gpt::ja', speakerName: 'Voiceger', styleName: '日本語 (ja)', label: '[日本語] Voiceger (ja)' },
+  { id: 'gpt::en', speakerName: 'Voiceger', styleName: '英語 (en)', label: '[英語] Voiceger (en)' },
+  { id: 'gpt::zh', speakerName: 'Voiceger', styleName: '中国語 (zh)', label: '[中国語] Voiceger (zh)' },
+  { id: 'gpt::ko', speakerName: 'Voiceger', styleName: '韓国語 (ko)', label: '[韓国語] Voiceger (ko)' },
+  { id: 'gpt::yue', speakerName: 'Voiceger', styleName: '広東語 (yue)', label: '[広東語] Voiceger (yue)' },
+  { id: 'gpt::all_ja', speakerName: 'Voiceger', styleName: '日英混在 (all_ja)', label: '[日英混在] Voiceger (all_ja)' },
+];
 
 function normalizeBaseUrl(engine: TtsEngineId, baseUrl?: string): string {
   const url = (baseUrl || DEFAULT_ENGINE_URLS[engine]).trim();
@@ -360,6 +370,46 @@ export async function checkTtsEngine(
     };
   }
 
+  if (engine === 'google-tts') {
+    const res = await checkGoogleTts();
+    return {
+      engine,
+      connected: res.connected,
+      version: res.version,
+      baseUrl: target,
+      error: res.error,
+    };
+  }
+
+  if (engine === 'voiceger') {
+    try {
+      // 1. VOICEVOX互換コネクター（/version または /speakers）を優先検出
+      const vvRes = await fetchWithTimeout(`${target}/version`, {}, 2500).catch(() => null);
+      if (vvRes && vvRes.ok) {
+        const ver = (await vvRes.text()).replace(/^"|"$/g, '').trim();
+        return { engine, connected: true, version: `互換API ${ver || 'OK'}`, baseUrl: target };
+      }
+      // 2. GPT-SoVITS / Voiceger ローカルAPIサーバー疎通確認
+      const rootRes = await fetchWithTimeout(`${target}/`, {}, 2500).catch(() => null);
+      if (rootRes && (rootRes.ok || rootRes.status === 404 || rootRes.status === 405)) {
+        return { engine, connected: true, version: 'GPT-SoVITS /tts', baseUrl: target };
+      }
+      return {
+        engine,
+        connected: false,
+        baseUrl: target,
+        error: 'Voiceger ローカルサーバーに接続できませんでした。',
+      };
+    } catch (err) {
+      return {
+        engine,
+        connected: false,
+        baseUrl: target,
+        error: `Voiceger 接続エラー: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
   if (engine === 'openai-tts') {
     if (!auth?.openaiApiKey) {
       return {
@@ -471,6 +521,26 @@ export async function getTtsVoices(
     return getEdgeTtsVoices();
   }
 
+  if (engine === 'google-tts') {
+    return getGoogleTtsVoices();
+  }
+
+  if (engine === 'voiceger') {
+    try {
+      const vvRes = await fetchWithTimeout(`${target}/speakers`, {}, 3000);
+      if (vvRes.ok) {
+        const raw = (await vvRes.json()) as VoicevoxSpeakerRaw[];
+        const parsed = parseVoicevoxSpeakers(raw);
+        if (parsed.length > 0) {
+          return parsed.map((v) => ({ ...v, id: `vv::${v.id}` }));
+        }
+      }
+    } catch {
+      // GPT-SoVITS /tts モードのフォールバック話者を返す
+    }
+    return VOICEGER_FALLBACK_VOICES;
+  }
+
   if (engine === 'openai-tts') {
     if (!auth?.openaiApiKey) return [];
     return OPENAI_TTS_VOICES.map((v) => ({
@@ -552,6 +622,76 @@ export async function synthesizeSpeech(
 
   if (req.engine === 'edge-tts') {
     return synthesizeEdgeTts(req);
+  }
+
+  if (req.engine === 'google-tts') {
+    return synthesizeGoogleTts(req);
+  }
+
+  if (req.engine === 'voiceger') {
+    // VOICEVOX互換コネクター経由
+    if (req.voiceId.startsWith('vv::')) {
+      const speakerId = Number(req.voiceId.slice(4));
+      const queryParams = new URLSearchParams({
+        text: req.text,
+        speaker: String(Number.isNaN(speakerId) ? 0 : speakerId),
+      });
+      const queryRes = await fetchWithTimeout(
+        `${target}/audio_query?${queryParams.toString()}`,
+        { method: 'POST' },
+        15000,
+      );
+      if (!queryRes.ok) {
+        throw new Error(`Voiceger互換 audio_query 失敗 (HTTP ${queryRes.status})`);
+      }
+      const audioQuery = (await queryRes.json()) as Record<string, unknown>;
+      audioQuery.speedScale = req.speedScale;
+      audioQuery.pitchScale = req.pitchScale;
+      audioQuery.intonationScale = req.intonationScale;
+      audioQuery.volumeScale = req.volumeScale;
+
+      const synthRes = await fetchWithTimeout(
+        `${target}/synthesis?speaker=${Number.isNaN(speakerId) ? 0 : speakerId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'audio/wav' },
+          body: JSON.stringify(audioQuery),
+        },
+        60000,
+      );
+      if (!synthRes.ok) {
+        throw new Error(`Voiceger互換 synthesis 失敗 (HTTP ${synthRes.status})`);
+      }
+      return {
+        audioBase64: Buffer.from(await synthRes.arrayBuffer()).toString('base64'),
+        mimeType: 'audio/wav',
+      };
+    }
+
+    // GPT-SoVITS / Voiceger ローカル API (POST /tts)
+    const textLang = req.voiceId.startsWith('gpt::') ? req.voiceId.slice(5) : 'ja';
+    const synthRes = await fetchWithTimeout(
+      `${target}/tts`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'audio/wav' },
+        body: JSON.stringify({
+          text: req.text,
+          text_lang: textLang,
+          speed_factor: Math.max(0.5, Math.min(2.0, req.speedScale)),
+          media_type: 'wav',
+        }),
+      },
+      60000,
+    );
+    if (!synthRes.ok) {
+      const errText = await synthRes.text().catch(() => '');
+      throw new Error(`Voiceger /tts 合成失敗 (HTTP ${synthRes.status}): ${errText.slice(0, 300)}`);
+    }
+    return {
+      audioBase64: Buffer.from(await synthRes.arrayBuffer()).toString('base64'),
+      mimeType: 'audio/wav',
+    };
   }
 
   if (req.engine === 'openai-tts') {

@@ -47,6 +47,10 @@ export interface DisplaySettings {
   /** 翻訳文専用のフォントファミリー名（空なら本文と同じフォントを使用） */
   translationFont?: string;
   fontSize: FontSizeId;
+  /** 本文フォントサイズ倍率（%：80〜250、10刻み、既定100） */
+  fontScale?: number;
+  /** カード内の読みルビ（<rt>）だけの相対サイズ倍率（例: 0.78 = 78%） */
+  rubyScale?: number;
   readingMode: ReadingDisplayMode;
   writingMode: WritingMode;
   showDisplayText: boolean;
@@ -83,6 +87,8 @@ export interface DictionaryEntry {
   id: string;
   surface: string;
   reading: string;
+  /** 任意のローマ字上書き（空欄なら reading からヘボン式へ自動変換） */
+  romaji?: string;
 }
 
 /** 全TTSエンジン共通の話者・スタイル選択肢 */
@@ -161,6 +167,10 @@ export interface CastCharacter {
   gender: 'male' | 'female' | 'unknown';
   description?: string;
   lineCount: number;
+  /** 言語別の翻訳済み役名（例: { en: "Melos", fr: "Mélos" }） */
+  localizedNames?: Record<string, string>;
+  /** フォールバック用のローマ字名 */
+  romajiName?: string;
 }
 
 export interface AutoCastResult {
@@ -360,6 +370,8 @@ export interface ExportBookRequest {
   rubyMode?: BookExportRubyMode;
   bodyFontFamily?: string;
   translationFontFamily?: string;
+  /** HTMLルビ出力に反映するユーザー読み辞書 */
+  dictionary?: DictionaryEntry[];
 }
 
 export interface ExportBookResult {
@@ -410,6 +422,37 @@ export interface AppUpdateInfo {
   publishedAt?: string;
 }
 
+export type MorphemeEnginePreference =
+  | 'sudachi'
+  | 'vibrato'
+  | 'lindera'
+  | 'ginza'
+  | 'kuromoji';
+
+export interface MorphemeEngineStatusItem {
+  id: MorphemeEnginePreference;
+  available: boolean;
+  running: boolean;
+  hasBinary: boolean;
+  hasDictionary: boolean;
+  canDownload: boolean;
+  dictionaryLabel?: string;
+  detailNote?: string;
+}
+
+export interface MorphemeEnginesStatus {
+  preferredEngine: MorphemeEnginePreference;
+  activeEngine: MorphemeEnginePreference;
+  engines: Record<MorphemeEnginePreference, MorphemeEngineStatusItem>;
+}
+
+export interface MorphemeDownloadProgress {
+  engine: MorphemeEnginePreference;
+  phase: 'downloading' | 'extracting' | 'installing' | 'done' | 'error';
+  percent: number;
+  message: string;
+}
+
 export interface SudachiStatus {
   available: boolean;
   running: boolean;
@@ -418,7 +461,8 @@ export interface SudachiStatus {
   dictionaryEdition?: 'full' | 'core' | 'custom';
   binaryPath?: string;
   dictionaryPath?: string;
-  activeEngine: 'sudachi' | 'kuromoji';
+  activeEngine: MorphemeEnginePreference;
+  preferredEngine?: MorphemeEnginePreference;
 }
 
 export interface SudachiDownloadProgress {
@@ -447,7 +491,7 @@ export interface AozoraApi {
   getAiSettings: () => Promise<AiSettingsPublic>;
   saveAiSettings: (req: SaveAiSettingsRequest) => Promise<AiSettingsPublic>;
   checkLocalAi: (baseUrl?: string, apiKeyOverride?: string) => Promise<LocalAiCheckResult>;
-  runAutoCast: (doc: AozoraDocument) => Promise<AutoCastResult>;
+  runAutoCast: (doc: AozoraDocument, targetLang?: string) => Promise<AutoCastResult>;
   runTranslateDocument: (req: TranslateDocumentRequest) => Promise<TranslateDocumentResult>;
   cancelAiTask: () => Promise<void>;
   onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => () => void;
@@ -475,6 +519,11 @@ export interface AozoraApi {
   onUpdateAvailable: (listener: (info: AppUpdateInfo) => void) => () => void;
   listSystemFonts: () => Promise<string[]>;
   getSudachiStatus: () => Promise<SudachiStatus>;
+  getMorphemeEnginesStatus: () => Promise<MorphemeEnginesStatus>;
+  setMorphemeEngine: (engine: MorphemeEnginePreference) => Promise<MorphemeEnginesStatus>;
+  installMorphemeEngine: (engine: MorphemeEnginePreference) => Promise<MorphemeEnginesStatus>;
+  cancelMorphemeInstall: () => Promise<void>;
+  onMorphemeDownloadProgress: (cb: (progress: MorphemeDownloadProgress) => void) => () => void;
   downloadSudachiFullDict: () => Promise<SudachiStatus>;
   cancelSudachiDownload: () => Promise<void>;
   onSudachiProgress: (listener: (progress: SudachiDownloadProgress) => void) => () => void;

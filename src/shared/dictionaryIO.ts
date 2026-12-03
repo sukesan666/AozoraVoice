@@ -1,0 +1,209 @@
+import type { DictionaryEntry } from './types';
+
+export interface ImportedDictionaryItem {
+  surface: string;
+  reading: string;
+  romaji?: string;
+}
+
+function escapeCsvField(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+function parseCsvLine(line: string, delimiter: ',' | '\t'): string[] {
+  if (delimiter === '\t') {
+    return line.split('\t').map((s) => s.trim());
+  }
+  const fields: string[] = [];
+  let cur = '';
+  let inQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuote && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuote = !inQuote;
+      }
+    } else if (ch === ',' && !inQuote) {
+      fields.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  fields.push(cur.trim());
+  return fields;
+}
+
+/**
+ * 読み辞書を UTF-8 BOM 付き CSV に変換する（Excel でも文字化けせず開ける）
+ */
+export function exportDictionaryToCsv(entries: DictionaryEntry[]): string {
+  const header = 'surface,reading,romaji';
+  const rows = entries.map((e) =>
+    [
+      escapeCsvField(e.surface),
+      escapeCsvField(e.reading),
+      escapeCsvField(e.romaji ?? ''),
+    ].join(','),
+  );
+  return `\uFEFF${[header, ...rows].join('\r\n')}\r\n`;
+}
+
+/**
+ * 読み辞書を共有用 JSON に変換する
+ */
+export function exportDictionaryToJson(entries: DictionaryEntry[]): string {
+  const payload = {
+    app: 'AozoraVoice',
+    version: 1,
+    entries: entries.map((e) => ({
+      surface: e.surface,
+      reading: e.reading,
+      ...(e.romaji ? { romaji: e.romaji } : {}),
+    })),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+export const GITHUB_DICTIONARY_CATEGORY_SLUG = 'ユーザー辞書共有-dictionaries';
+export const GITHUB_DICTIONARY_BROWSE_URL = `https://github.com/sukesan666/AozoraVoice/discussions/categories/${encodeURIComponent(GITHUB_DICTIONARY_CATEGORY_SLUG)}`;
+
+/**
+ * GitHub Discussions の新規投稿画面（タイトル＆CSV本文自動入力済み）のURLを生成する。
+ * URL長が長すぎる場合は truncated=true を返し、呼び出し側でクリップボードコピーを併用できる。
+ */
+export function buildDictionaryShareUrl(
+  entries: DictionaryEntry[],
+  options?: { bookTitle?: string; locale?: string },
+): { url: string; csvText: string; truncated: boolean } {
+  const isJa = (options?.locale ?? 'ja') === 'ja';
+  const csvBody = [
+    'surface,reading,romaji',
+    ...entries.map((e) =>
+      [
+        escapeCsvField(e.surface),
+        escapeCsvField(e.reading),
+        escapeCsvField(e.romaji ?? ''),
+      ].join(','),
+    ),
+  ].join('\n');
+
+  const prefix = options?.bookTitle ? (isJa ? `【${options.bookTitle}】` : `[${options.bookTitle}] `) : '';
+  const title = isJa
+    ? `${prefix}ユーザー辞書（${entries.length}語）`
+    : `${prefix}User Dictionary (${entries.length} entries)`;
+
+  const fullBody = isJa
+    ? [
+        `AozoraVoice の読み辞書（${entries.length}語）を共有します。`,
+        '',
+        '以下のブロックをコピーして、アプリの「辞書」タブ →「貼付」ボタンからそのまま取り込めます。',
+        '',
+        '```csv',
+        csvBody,
+        '```',
+      ].join('\n')
+    : [
+        `Sharing an AozoraVoice reading dictionary (${entries.length} entries).`,
+        '',
+        'Copy the block below and click "Paste" in the Dictionary tab to import directly.',
+        '',
+        '```csv',
+        csvBody,
+        '```',
+      ].join('\n');
+
+  const base = 'https://github.com/sukesan666/AozoraVoice/discussions/new';
+  const params = new URLSearchParams({
+    category: GITHUB_DICTIONARY_CATEGORY_SLUG,
+    title,
+    body: fullBody,
+  });
+  const candidateUrl = `${base}?${params.toString()}`;
+
+  if (candidateUrl.length <= 6000) {
+    return { url: candidateUrl, csvText: csvBody, truncated: false };
+  }
+
+  const shortBody = isJa
+    ? `AozoraVoice の読み辞書（${entries.length}語）を共有します。\n\n（※ 語数が多いため、クリップボードにコピーされた CSV を下に貼り付けるか、エクスポートした CSV ファイルをドラッグ＆ドロップして添付してください）\n\n\`\`\`csv\n\n\`\`\``
+    : `Sharing an AozoraVoice reading dictionary (${entries.length} entries).\n\n(Paste the CSV from your clipboard below or attach the exported CSV file.)\n\n\`\`\`csv\n\n\`\`\``;
+  const fallbackParams = new URLSearchParams({
+    category: GITHUB_DICTIONARY_CATEGORY_SLUG,
+    title,
+    body: shortBody,
+  });
+  return { url: `${base}?${fallbackParams.toString()}`, csvText: csvBody, truncated: true };
+}
+
+/**
+ * JSON / CSV / TSV 形式の辞書ファイル文字列（またはMarkdownコードブロックを含む投稿本文）を自動判別してパースする
+ */
+export function parseImportedDictionary(rawContent: string): ImportedDictionaryItem[] {
+  let content = rawContent.replace(/^\uFEFF/, '').trim();
+  if (!content) return [];
+
+  // Markdown のコードブロック（```csv ... ``` / ```json ... ``` 等）が含まれていれば中身を優先抽出
+  const fencedMatch = content.match(/```(?:csv|tsv|json|txt)?\s*\r?\n([\s\S]*?)```/i);
+  if (fencedMatch && fencedMatch[1]?.trim()) {
+    content = fencedMatch[1].trim();
+  }
+
+  // 1. JSON 形式（配列 または { entries: [...] }）
+  if (content.startsWith('{') || content.startsWith('[')) {
+    const parsed = JSON.parse(content) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown }).entries)
+        ? (parsed as { entries: unknown[] }).entries
+        : [];
+    const items: ImportedDictionaryItem[] = [];
+    for (const row of list) {
+      if (!row || typeof row !== 'object') continue;
+      const obj = row as Record<string, unknown>;
+      const surface = typeof obj.surface === 'string' ? obj.surface.trim() : '';
+      const reading = typeof obj.reading === 'string' ? obj.reading.trim() : '';
+      const romaji = typeof obj.romaji === 'string' ? obj.romaji.trim() : '';
+      if (surface && (reading || romaji)) {
+        items.push({ surface, reading, ...(romaji ? { romaji } : {}) });
+      }
+    }
+    return items;
+  }
+
+  // 2. CSV / TSV 形式
+  const lines = content.split(/\r?\n/);
+  const items: ImportedDictionaryItem[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+
+    const delimiter: ',' | '\t' = line.includes('\t') ? '\t' : ',';
+    const cols = parseCsvLine(line, delimiter);
+    const surface = (cols[0] ?? '').trim();
+    const reading = (cols[1] ?? '').trim();
+    const romaji = (cols[2] ?? '').trim();
+
+    // ヘッダー行を自動スキップ（コメント行の直後にヘッダーが来る場合にも対応）
+    if (
+      items.length === 0 &&
+      (surface.toLowerCase() === 'surface' || surface === '表記' || surface === '単語') &&
+      (reading.toLowerCase() === 'reading' || reading === '読み' || reading === 'よみ')
+    ) {
+      continue;
+    }
+
+    if (surface && (reading || romaji)) {
+      items.push({ surface, reading, ...(romaji ? { romaji } : {}) });
+    }
+  }
+
+  return items;
+}

@@ -14,6 +14,9 @@ import {
   Wand2,
   XCircle,
 } from 'lucide-react';
+import type { TtsEngineId } from '@shared/ttsEngines';
+import { getLocalizedCharacterName, getLocalizedVoiceLabel } from '@shared/ttsEngineLocales';
+import { filterVoicesForCast, isLanguageOnlyVoiceEngine } from '@shared/ttsVoiceMatcher';
 import type {
   AiProviderId,
   AiSettingsPublic,
@@ -35,6 +38,8 @@ interface AiCastPanelProps {
   onAssignCharacterVoice: (characterName: string, voiceId: string) => void;
   onAutoAssignVoices: () => void;
   onRunAutoCast: () => Promise<void>;
+  engine: TtsEngineId;
+  speechSource: 'original' | 'translation';
   translationLang: string;
   onTranslationLangChange: (lang: string) => void;
   onRunTranslate: (onlyMissing: boolean) => Promise<void>;
@@ -64,6 +69,8 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
   onAssignCharacterVoice,
   onAutoAssignVoices,
   onRunAutoCast,
+  engine,
+  speechSource,
   translationLang,
   onTranslationLangChange,
   onRunTranslate,
@@ -72,7 +79,7 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
   onCancelAiTask,
   hasDocument,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [showKeyForm, setShowKeyForm] = useState(
     !aiSettings.hasGeminiKey &&
       !aiSettings.hasOpenAiKey &&
@@ -168,6 +175,10 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
     }
   };
 
+  const activeSpeechLang = speechSource === 'translation' ? translationLang : 'ja';
+  const languageOnlyEngine = isLanguageOnlyVoiceEngine(engine, voices);
+  const castVoices = filterVoicesForCast(engine, voices, activeSpeechLang);
+
   const progressPercent =
     aiProgress && aiProgress.total > 0
       ? Math.round((aiProgress.current / aiProgress.total) * 100)
@@ -224,7 +235,7 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
             {t('ai.runCast')}
           </button>
 
-          {characters.length > 0 && voices.length > 0 && (
+          {characters.length > 0 && castVoices.length > 0 && !languageOnlyEngine && (
             <button
               type="button"
               onClick={onAutoAssignVoices}
@@ -236,35 +247,55 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
           )}
         </div>
 
+        {languageOnlyEngine && (
+          <p className="rounded-lg border border-amber-500/20 bg-slate-950/60 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200/80">
+            {locale === 'ja'
+              ? '※ 選択中のエンジンは言語ごとの単一音声のため、登場人物別の話者割り当てには非対応です（複数話者に対応したエンジンで配役できます）。'
+              : 'Note: This engine uses a single voice per language and does not support per-character casting. Switch to a multi-voice engine for casting.'}
+          </p>
+        )}
+
         {/* 配役リスト */}
         {characters.length > 0 && (
           <div className="max-h-52 space-y-1.5 overflow-y-auto pt-1 pr-1">
-            {characters.map((ch) => (
-              <div
-                key={ch.name}
-                className="space-y-1 rounded-lg border border-slate-800 bg-slate-950/70 p-2"
-              >
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-semibold text-amber-200">{ch.name}</span>
-                  <span className="text-[10px] text-slate-500">
-                    {t('ai.linesCount', { count: ch.lineCount })}
-                  </span>
-                </div>
-                <select
-                  value={characterVoiceMap[ch.name] ?? ''}
-                  onChange={(e) => onAssignCharacterVoice(ch.name, e.target.value)}
-                  disabled={voices.length === 0}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+            {characters.map((ch) => {
+              const displayName = getLocalizedCharacterName(ch, ch.name, locale);
+              return (
+                <div
+                  key={ch.name}
+                  className="space-y-1 rounded-lg border border-slate-800 bg-slate-950/70 p-2"
                 >
-                  <option value="">{t('ai.useDefaultDialogue')}</option>
-                  {voices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate font-semibold text-amber-200" title={ch.name}>
+                      {displayName}
+                      {locale !== 'ja' && displayName !== ch.name && (
+                        <span className="ml-1 font-normal text-[10px] text-slate-400">
+                          ({ch.name})
+                        </span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-slate-500">
+                      {t('ai.linesCount', { count: ch.lineCount })}
+                    </span>
+                  </div>
+                  {!languageOnlyEngine && (
+                    <select
+                      value={characterVoiceMap[ch.name] ?? ''}
+                      onChange={(e) => onAssignCharacterVoice(ch.name, e.target.value)}
+                      disabled={castVoices.length === 0}
+                      className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+                    >
+                      <option value="">{t('ai.useDefaultDialogue')}</option>
+                      {castVoices.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {getLocalizedVoiceLabel(v, locale)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -442,19 +473,27 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
                       type="text"
                       value={localModel}
                       onChange={(e) => setLocalModel(e.target.value)}
-                      placeholder="例: gemma3:12b / qwen2.5:14b（空欄なら自動選択）"
+                      placeholder={
+                        locale === 'ja'
+                          ? '例: gemma3:12b / qwen2.5:14b（空欄なら自動選択）'
+                          : 'e.g. gemma3:12b / qwen2.5:14b (blank = auto)'
+                      }
                       className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
                     />
                   )}
                 </div>
 
                 <KeyInputRow
-                  label="認証トークン（不要なら空欄）"
+                  label={locale === 'ja' ? '認証トークン（不要なら空欄）' : 'Auth Token (optional)'}
                   configured={aiSettings.hasLocalApiKey}
                   value={localKeyInput}
                   onChange={setLocalKeyInput}
                   onClear={() => void handleClearKey('localApiKey')}
-                  placeholder="Colab等でBearer認証を設定した場合のみ"
+                  placeholder={
+                    locale === 'ja'
+                      ? 'Colab等でBearer認証を設定した場合のみ'
+                      : 'Only if Bearer auth is enabled'
+                  }
                 />
 
                 {localCheckResult && (
@@ -464,7 +503,9 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
                     }`}
                   >
                     {localCheckResult.connected
-                      ? `接続OK（${localCheckResult.models.length}個のモデルを検出）`
+                      ? locale === 'ja'
+                        ? `接続OK（${localCheckResult.models.length}個のモデルを検出）`
+                        : `Connected (${localCheckResult.models.length} models found)`
                       : localCheckResult.error}
                   </p>
                 )}
@@ -483,7 +524,11 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
 
             {/* OpenAI Key */}
             <KeyInputRow
-              label="OpenAI API Key (翻訳・多言語TTS)"
+              label={
+                locale === 'ja'
+                  ? 'OpenAI API Key (翻訳・多言語TTS)'
+                  : 'OpenAI API Key (Translation / TTS)'
+              }
               configured={aiSettings.hasOpenAiKey}
               value={openaiKeyInput}
               onChange={setOpenaiKeyInput}
@@ -493,7 +538,11 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
 
             {/* DeepL Key */}
             <KeyInputRow
-              label="DeepL API Key (Free/Pro自動判別)"
+              label={
+                locale === 'ja'
+                  ? 'DeepL API Key (Free/Pro自動判別)'
+                  : 'DeepL API Key (Auto Free/Pro)'
+              }
               configured={aiSettings.hasDeepLKey}
               value={deeplKeyInput}
               onChange={setDeeplKeyInput}
@@ -504,7 +553,9 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
             {/* モデル名 */}
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
-                <label className="block text-slate-400">Geminiモデル</label>
+                <label className="block text-slate-400">
+                  {locale === 'ja' ? 'Geminiモデル' : 'Gemini Model'}
+                </label>
                 <input
                   type="text"
                   value={geminiModel}
@@ -513,7 +564,9 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-slate-400">OpenAIモデル</label>
+                <label className="block text-slate-400">
+                  {locale === 'ja' ? 'OpenAIモデル' : 'OpenAI Model'}
+                </label>
                 <input
                   type="text"
                   value={openaiModel}

@@ -1,9 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookMarked,
   BookOpen,
   CheckCircle2,
-  Cpu,
   Download,
   ExternalLink,
   FolderOpen,
@@ -19,6 +18,21 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { AOZORA_SAMPLES } from '@shared/samples';
+import {
+  buildDictionaryShareUrl,
+  exportDictionaryToCsv,
+  exportDictionaryToJson,
+  GITHUB_DICTIONARY_BROWSE_URL,
+  parseImportedDictionary,
+  type ImportedDictionaryItem,
+} from '@shared/dictionaryIO';
+import {
+  getLocalizedEngineDescription,
+  getLocalizedEngineGuideHint,
+  getLocalizedEngineName,
+  getLocalizedEngineVersion,
+  getLocalizedVoiceLabel,
+} from '@shared/ttsEngineLocales';
 import { getEnginePreset, TTS_ENGINE_PRESETS, type TtsEngineId } from '@shared/ttsEngines';
 import type {
   AiSettingsPublic,
@@ -26,9 +40,10 @@ import type {
   CastCharacter,
   DictionaryEntry,
   LibraryBookSummary,
+  MorphemeDownloadProgress,
+  MorphemeEnginePreference,
+  MorphemeEnginesStatus,
   SaveAiSettingsRequest,
-  SudachiDownloadProgress,
-  SudachiStatus,
   TtsEngineStatus,
   TtsVoiceOption,
   TtsVoiceSettings,
@@ -48,8 +63,9 @@ interface SidebarProps {
   onVoiceSettingsChange: (next: TtsVoiceSettings) => void;
   onSelectEngine: (engine: TtsEngineId) => void;
   dictionary: DictionaryEntry[];
-  onAddDictionary: (surface: string, reading: string) => void;
+  onAddDictionary: (surface: string, reading: string, romaji?: string) => void;
   onRemoveDictionary: (id: string) => void;
+  onImportDictionary: (items: ImportedDictionaryItem[]) => void;
   onLoadUrl: (url: string) => void;
   onLoadLocalFile: () => void;
   onLoadDemo: () => void;
@@ -73,10 +89,13 @@ interface SidebarProps {
   hasDocument: boolean;
   libraryBooks: LibraryBookSummary[];
   currentDocumentId?: string;
+  currentDocumentTitle?: string;
   onOpenLibraryBook: (id: string) => void;
   onDeleteLibraryBook: (id: string) => void;
   onOpenAozoraBrowser: () => void;
   showSamples: boolean;
+  speechSource: 'original' | 'translation';
+  onMorphemeEngineChanged?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -92,6 +111,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   dictionary,
   onAddDictionary,
   onRemoveDictionary,
+  onImportDictionary,
   onLoadUrl,
   onLoadLocalFile,
   onLoadDemo,
@@ -115,16 +135,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   hasDocument,
   libraryBooks,
   currentDocumentId,
+  currentDocumentTitle,
   onOpenLibraryBook,
   onDeleteLibraryBook,
   onOpenAozoraBrowser,
   showSamples,
+  speechSource,
+  onMorphemeEngineChanged,
 }) => {
   const { locale, t } = useI18n();
   const showRomaji = locale !== 'ja';
   const [urlInput, setUrlInput] = useState('');
   const [dictSurface, setDictSurface] = useState('');
   const [dictReading, setDictReading] = useState('');
+  const [dictRomaji, setDictRomaji] = useState('');
+  const [dictIoError, setDictIoError] = useState<string | null>(null);
+  const dictFileInputRef = useRef<HTMLInputElement | null>(null);
   const [aivisHubInput, setAivisHubInput] = useState('');
   const [activeTab, setActiveTab] = useState<'source' | 'voice' | 'ai' | 'dict'>('source');
 
@@ -139,10 +165,79 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const handleDictSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!dictSurface.trim() || !dictReading.trim()) return;
-    onAddDictionary(dictSurface.trim(), dictReading.trim());
+    if (!dictSurface.trim() || (!dictReading.trim() && !dictRomaji.trim())) return;
+    onAddDictionary(dictSurface.trim(), dictReading.trim(), dictRomaji.trim() || undefined);
     setDictSurface('');
     setDictReading('');
+    setDictRomaji('');
+  };
+
+  const triggerDownloadText = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = window.document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleImportDictFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setDictIoError(null);
+    try {
+      const text = await file.text();
+      const items = parseImportedDictionary(text);
+      if (items.length === 0) {
+        setDictIoError(
+          locale === 'ja'
+            ? '読み込める辞書データが見つかりませんでした（CSV / TSV / JSON対応）。'
+            : 'No valid dictionary entries found (CSV / TSV / JSON supported).',
+        );
+        return;
+      }
+      onImportDictionary(items);
+    } catch (err) {
+      setDictIoError(err instanceof Error ? err.message : 'Import failed');
+    }
+  };
+
+  const handleImportDictFromClipboard = async () => {
+    setDictIoError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      const items = parseImportedDictionary(text);
+      if (items.length === 0) {
+        setDictIoError(
+          locale === 'ja'
+            ? 'クリップボードに読み込める辞書データがありません。'
+            : 'No valid dictionary data found in clipboard.',
+        );
+        return;
+      }
+      onImportDictionary(items);
+    } catch (err) {
+      setDictIoError(err instanceof Error ? err.message : 'Clipboard read failed');
+    }
+  };
+
+  const handleShareDictionaryToGitHub = async () => {
+    if (dictionary.length === 0) return;
+    setDictIoError(null);
+    const { url, csvText, truncated } = buildDictionaryShareUrl(dictionary, {
+      bookTitle: currentDocumentTitle,
+      locale,
+    });
+    if (truncated) {
+      try {
+        await navigator.clipboard.writeText(csvText);
+      } catch {
+        // クリップボード失敗時はそのまま開く
+      }
+    }
+    onOpenExternalUrl(url);
   };
 
   const handleAivisHubSubmit = async (e: React.FormEvent) => {
@@ -155,7 +250,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside className="flex h-full w-88 shrink-0 flex-col border-r border-slate-800 bg-slate-900/80">
       {/* ヘッダー */}
-      <div className="border-b border-slate-800 px-4 py-3.5">
+      <div className="border-b border-slate-800 px-4 py-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-500/30">
             <BookOpen className="h-5 w-5" />
@@ -164,60 +259,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <h1 className="text-sm font-bold tracking-tight text-slate-100">AozoraVoice</h1>
             <p className="text-[11px] text-slate-400">{t('app.subtitle')}</p>
           </div>
-        </div>
-
-        {/* TTSエンジン クイック選択＆接続バッジ */}
-        <div className="mt-3 space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-              <Cpu className="h-3.5 w-3.5 text-indigo-400" />
-              <span>{t('tts.engineLabel')}</span>
-            </div>
-            <select
-              value={voiceSettings.engine}
-              onChange={(e) => onSelectEngine(e.target.value as TtsEngineId)}
-              className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
-            >
-              {TTS_ENGINE_PRESETS.map((preset) => (
-                <option key={preset.id} value={preset.id}>
-                  {preset.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-              {engineStatus.connected ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                  <span className="truncate text-emerald-300">
-                    {currentPreset.shortName} {t('tts.connected')}{' '}
-                    {engineStatus.version ? `(${engineStatus.version})` : ''}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                  <span className="truncate text-amber-300">
-                    {currentPreset.shortName} {t('tts.disconnected')}
-                  </span>
-                </>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={onRefreshEngine}
-              disabled={checkingEngine}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${checkingEngine ? 'animate-spin' : ''}`} />
-              {t('tts.recheck')}
-            </button>
-          </div>
-          {!engineStatus.connected && (
-            <p className="text-[11px] leading-relaxed text-slate-400">{currentPreset.guideHint}</p>
-          )}
         </div>
       </div>
 
@@ -454,7 +495,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {activeTab === 'voice' && (
           <div className="space-y-5">
             {/* エンジン選択カード */}
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <label className="block text-xs font-semibold text-slate-300">
                 {t('voice.engineSelect')}
               </label>
@@ -465,13 +506,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
               >
                 {TTS_ENGINE_PRESETS.map((preset) => (
                   <option key={preset.id} value={preset.id}>
-                    {preset.name}
+                    {getLocalizedEngineName(preset, locale)}
                   </option>
                 ))}
               </select>
               <p className="text-[11px] leading-relaxed text-slate-500">
-                {currentPreset.description}
+                {getLocalizedEngineDescription(voiceSettings.engine, locale)}
               </p>
+
+              {/* エンジン接続状態帯＆再確認ボタン */}
+              <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
+                    {engineStatus.connected ? (
+                      <>
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span className="truncate text-emerald-300">
+                          {currentPreset.shortName} {t('tts.connected')}{' '}
+                          {engineStatus.version
+                            ? `(${getLocalizedEngineVersion(engineStatus.version, locale)})`
+                            : ''}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        <span className="truncate text-amber-300">
+                          {currentPreset.shortName} {t('tts.disconnected')}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRefreshEngine}
+                    disabled={checkingEngine}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${checkingEngine ? 'animate-spin' : ''}`} />
+                    {t('tts.recheck')}
+                  </button>
+                </div>
+                {!engineStatus.connected && (
+                  <p className="text-[11px] leading-relaxed text-slate-400">
+                    {getLocalizedEngineGuideHint(voiceSettings.engine, locale)}
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* ナレーター話者 */}
@@ -494,7 +575,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 ) : (
                   voices.map((opt) => (
                     <option key={opt.id} value={opt.id}>
-                      {opt.label}
+                      {getLocalizedVoiceLabel(opt, locale)}
                     </option>
                   ))
                 )}
@@ -520,7 +601,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <option value="">{t('voice.sameAsNarrator')}</option>
                 {voices.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    {opt.label}
+                    {getLocalizedVoiceLabel(opt, locale)}
                   </option>
                 ))}
               </select>
@@ -672,7 +753,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {/* 接続先URL */}
             <div className="space-y-1.5 border-t border-slate-800 pt-4">
               <label className="block text-xs font-semibold text-slate-300">
-                {t('voice.endpointLabel', { engine: currentPreset.name })}
+                {t('voice.endpointLabel', {
+                  engine: getLocalizedEngineName(currentPreset, locale),
+                })}
               </label>
               <input
                 type="text"
@@ -694,6 +777,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onAssignCharacterVoice={onAssignCharacterVoice}
             onAutoAssignVoices={onAutoAssignVoices}
             onRunAutoCast={onRunAutoCast}
+            engine={voiceSettings.engine}
+            speechSource={speechSource}
             translationLang={translationLang}
             onTranslationLangChange={onTranslationLangChange}
             onRunTranslate={onRunTranslate}
@@ -706,7 +791,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {activeTab === 'dict' && (
           <div className="space-y-4">
-            <SudachiStatusCard />
+            <SudachiStatusCard onEngineChanged={onMorphemeEngineChanged} />
 
             <p className="text-[11px] leading-relaxed text-slate-400">{t('dict.desc')}</p>
 
@@ -725,15 +810,116 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 placeholder={t('dict.readingPlaceholder')}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
+              <input
+                type="text"
+                value={dictRomaji}
+                onChange={(e) => setDictRomaji(e.target.value)}
+                placeholder={
+                  locale === 'ja'
+                    ? 'ローマ字（任意・空欄なら読みから自動変換）'
+                    : 'Romaji (optional, auto from reading if blank)'
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
               <button
                 type="submit"
-                disabled={!dictSurface.trim() || !dictReading.trim()}
+                disabled={!dictSurface.trim() || (!dictReading.trim() && !dictRomaji.trim())}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
                 {t('dict.add')}
               </button>
             </form>
+
+            {/* 辞書のインポート / エクスポート / コミュニティ共有 */}
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
+              <input
+                ref={dictFileInputRef}
+                type="file"
+                accept=".csv,.tsv,.json,.txt"
+                onChange={(e) => void handleImportDictFile(e)}
+                className="hidden"
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => dictFileInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800"
+                  title={locale === 'ja' ? 'CSV / TSV / JSON を読み込み' : 'Import CSV / TSV / JSON'}
+                >
+                  <Upload className="h-3 w-3 text-indigo-400" />
+                  {locale === 'ja' ? 'ファイル取込' : 'Import File'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleImportDictFromClipboard()}
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800"
+                  title={
+                    locale === 'ja'
+                      ? 'コピーしたGitHub投稿やCSVをそのまま取込'
+                      : 'Import dictionary text from clipboard'
+                  }
+                >
+                  <Upload className="h-3 w-3 text-amber-400" />
+                  {locale === 'ja' ? '貼付で取込' : 'Paste Import'}
+                </button>
+                <button
+                  type="button"
+                  disabled={dictionary.length === 0}
+                  onClick={() =>
+                    triggerDownloadText(
+                      exportDictionaryToCsv(dictionary),
+                      'aozora-dictionary.csv',
+                      'text/csv;charset=utf-8',
+                    )
+                  }
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Download className="h-3 w-3 text-emerald-400" />
+                  {locale === 'ja' ? 'CSV出力' : 'Export CSV'}
+                </button>
+                <button
+                  type="button"
+                  disabled={dictionary.length === 0}
+                  onClick={() =>
+                    triggerDownloadText(
+                      exportDictionaryToJson(dictionary),
+                      'aozora-dictionary.json',
+                      'application/json;charset=utf-8',
+                    )
+                  }
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <Download className="h-3 w-3 text-sky-400" />
+                  {locale === 'ja' ? 'JSON出力' : 'Export JSON'}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={dictionary.length === 0}
+                  onClick={() => void handleShareDictionaryToGitHub()}
+                  className="inline-flex items-center justify-center gap-1 rounded-md bg-indigo-600/90 px-2 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-40"
+                  title={
+                    locale === 'ja'
+                      ? 'タイトルと辞書CSVを入力した状態でGitHub投稿画面を開く'
+                      : 'Open GitHub Discussions with title & CSV prefilled'
+                  }
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  {locale === 'ja' ? 'GitHubへ投稿' : 'Post to GitHub'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenExternalUrl(GITHUB_DICTIONARY_BROWSE_URL)}
+                  className="inline-flex items-center justify-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-950/30 px-2 py-1.5 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-950/60"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  {locale === 'ja' ? '共有辞書を探す' : 'Browse Dicts'}
+                </button>
+              </div>
+              {dictIoError && <p className="text-[10px] text-rose-300">{dictIoError}</p>}
+            </div>
 
             <div className="space-y-1.5">
               {dictionary.length === 0 ? (
@@ -746,10 +932,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     key={entry.id}
                     className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
                       <span className="font-medium text-slate-100">{entry.surface}</span>
-                      <span className="mx-1.5 text-slate-500">→</span>
-                      <span className="text-indigo-300">{entry.reading}</span>
+                      {entry.reading && (
+                        <>
+                          <span className="text-slate-500">→</span>
+                          <span className="text-indigo-300">{entry.reading}</span>
+                        </>
+                      )}
+                      {entry.romaji && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                          {entry.romaji}
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -770,16 +965,76 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
 };
 
-const SudachiStatusCard: React.FC = () => {
+const MORPHEME_ENGINE_META: Record<
+  MorphemeEnginePreference,
+  {
+    labelJa: string;
+    labelEn: string;
+    descJa: string;
+    descEn: string;
+    downloadLabelJa?: string;
+    downloadLabelEn?: string;
+  }
+> = {
+  sudachi: {
+    labelJa: 'Sudachi (Rust + SudachiDict full)',
+    labelEn: 'Sudachi (Rust + SudachiDict full)',
+    descJa: '現代語・固有名詞・複合語に強い Apache-2.0 の高速 Rust 解析器。',
+    descEn: 'Fast Rust analyzer with SudachiDict full for modern Japanese & proper nouns.',
+    downloadLabelJa: 'SudachiDict full をダウンロード (~121MB)',
+    downloadLabelEn: 'Download SudachiDict full (~121 MB)',
+  },
+  vibrato: {
+    labelJa: 'Vibrato (Rust + UniDic 3.1.1)',
+    labelEn: 'Vibrato (Rust + UniDic 3.1.1)',
+    descJa: 'MeCab 互換の超高速 Rust 解析器。国語研 UniDic-CWJ 3.1.1 辞書で小説・文語に高精度。',
+    descEn: 'Ultra-fast MeCab-compatible Rust analyzer with UniDic-CWJ 3.1.1 for literary text.',
+    downloadLabelJa: 'UniDic-CWJ 3.1.1 辞書をダウンロード (~150MB)',
+    downloadLabelEn: 'Download UniDic-CWJ 3.1.1 (~150 MB)',
+  },
+  lindera: {
+    labelJa: 'Lindera (Rust + UniDic-CWJ)',
+    labelEn: 'Lindera (Rust + UniDic-CWJ)',
+    descJa: '公式バイナリ＋UniDic-CWJ 辞書をアプリ内からまとめて導入できる Rust 解析器。',
+    descEn: 'Rust analyzer with official CLI & UniDic-CWJ downloadable directly in-app.',
+    downloadLabelJa: 'Lindera + UniDic-CWJ をダウンロード',
+    downloadLabelEn: 'Download Lindera + UniDic-CWJ',
+  },
+  ginza: {
+    labelJa: 'GiNZA (spaCy + ELECTRA)',
+    labelEn: 'GiNZA (spaCy + ELECTRA)',
+    descJa: 'Transformer (ja_ginza_electra) を用いる最高精度の文脈解析器（Python 3 連携）。',
+    descEn: 'Highest-accuracy Transformer analyzer (ja_ginza_electra) via Python 3.',
+    downloadLabelJa: 'GiNZA (ja_ginza_electra) をインストール',
+    downloadLabelEn: 'Install GiNZA (ja_ginza_electra)',
+  },
+  kuromoji: {
+    labelJa: 'kuromoji (内蔵 IPADic)',
+    labelEn: 'kuromoji (Built-in IPADic)',
+    descJa: '追加ダウンロード不要で完全オフライン動作する軽量・内蔵解析器。',
+    descEn: 'Lightweight built-in offline analyzer requiring no extra downloads.',
+  },
+};
+
+const MORPHEME_ENGINE_ORDER: MorphemeEnginePreference[] = [
+  'sudachi',
+  'vibrato',
+  'lindera',
+  'ginza',
+  'kuromoji',
+];
+
+const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngineChanged }) => {
   const { locale } = useI18n();
-  const [status, setStatus] = useState<SudachiStatus | null>(null);
+  const [status, setStatus] = useState<MorphemeEnginesStatus | null>(null);
   const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState<SudachiDownloadProgress | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [progress, setProgress] = useState<MorphemeDownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void window.aozoraApi?.getSudachiStatus?.().then(setStatus).catch(() => {});
-    const off = window.aozoraApi?.onSudachiProgress?.((p) => {
+    void window.aozoraApi?.getMorphemeEnginesStatus?.().then(setStatus).catch(() => {});
+    const off = window.aozoraApi?.onMorphemeDownloadProgress?.((p) => {
       setProgress(p);
     });
     return () => {
@@ -787,14 +1042,36 @@ const SudachiStatusCard: React.FC = () => {
     };
   }, []);
 
-  const handleDownload = async () => {
+  const selectedEngine: MorphemeEnginePreference = status?.preferredEngine ?? 'sudachi';
+  const activeEngine: MorphemeEnginePreference = status?.activeEngine ?? 'kuromoji';
+  const selectedItem = status?.engines?.[selectedEngine];
+  const selectedMeta = MORPHEME_ENGINE_META[selectedEngine];
+
+  const handleSelectEngine = async (engine: MorphemeEnginePreference) => {
+    if (!window.aozoraApi?.setMorphemeEngine) return;
+    setSwitching(true);
+    setError(null);
+    try {
+      const next = await window.aozoraApi.setMorphemeEngine(engine);
+      setStatus(next);
+      onEngineChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Switch failed');
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const handleInstall = async () => {
+    if (!window.aozoraApi?.installMorphemeEngine) return;
     setDownloading(true);
     setError(null);
     try {
-      const next = await window.aozoraApi.downloadSudachiFullDict();
+      const next = await window.aozoraApi.installMorphemeEngine(selectedEngine);
       setStatus(next);
+      onEngineChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Download failed');
+      setError(err instanceof Error ? err.message : 'Install failed');
     } finally {
       setDownloading(false);
       setProgress(null);
@@ -804,41 +1081,54 @@ const SudachiStatusCard: React.FC = () => {
   const isJa = locale === 'ja';
 
   return (
-    <div className="space-y-2 rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-3">
+    <div className="space-y-2.5 rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-3">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-indigo-200">
-          {isJa ? '形態素解析エンジン (ルビ精度)' : 'Morphological Engine (Ruby)'}
+          {isJa ? '形態素解析エンジン (ルビ)' : 'Morphological Engine (Ruby)'}
         </span>
         <span
           className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-            status?.activeEngine === 'sudachi'
+            activeEngine === selectedEngine && selectedItem?.available
               ? 'bg-emerald-500/20 text-emerald-300'
-              : 'bg-slate-800 text-slate-300'
+              : 'bg-amber-500/20 text-amber-300'
           }`}
         >
-          {status?.activeEngine === 'sudachi'
-            ? `Sudachi (${status.dictionaryEdition ?? 'full'})`
-            : 'kuromoji'}
+          {activeEngine}
         </span>
       </div>
 
+      {/* 6エンジン切替ドロップダウン */}
+      <select
+        value={selectedEngine}
+        disabled={switching || downloading}
+        onChange={(e) => void handleSelectEngine(e.target.value as MorphemeEnginePreference)}
+        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+      >
+        {MORPHEME_ENGINE_ORDER.map((id) => {
+          const item = status?.engines?.[id];
+          const meta = MORPHEME_ENGINE_META[id];
+          const readyMark = item?.available ? '✓ ' : '';
+          return (
+            <option key={id} value={id}>
+              {readyMark}
+              {isJa ? meta.labelJa : meta.labelEn}
+            </option>
+          );
+        })}
+      </select>
+
       <p className="text-[11px] leading-relaxed text-slate-400">
-        {status?.activeEngine === 'sudachi'
-          ? isJa
-            ? 'Rust版 Sudachi + SudachiDict full が常駐稼働中です（古語・固有名詞の高精度ルビに対応）。'
-            : 'Rust Sudachi + SudachiDict full is active for high-accuracy Furigana & Romaji ruby.'
-          : isJa
-            ? 'SudachiDict full（約121MB・Apache-2.0）を導入すると、人名・固有名詞・文語のルビ精度が大幅に向上します。'
-            : 'Download SudachiDict full (~121 MB, Apache-2.0) for higher-accuracy Furigana & Romaji ruby.'}
+        {isJa ? selectedMeta.descJa : selectedMeta.descEn}
       </p>
 
-      {!status?.hasDictionary && (
+      {/* 未導入エンジンのアプリ内ダウンロード／インストール */}
+      {selectedItem?.canDownload && (
         <div className="space-y-1.5">
           {downloading ? (
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[10px] text-indigo-200">
-                <span className="truncate">{progress?.message ?? 'Downloading...'}</span>
-                <span className="font-mono">{progress?.percent ?? 0}%</span>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-indigo-200">
+                <span className="truncate">{progress?.message ?? 'Installing...'}</span>
+                <span className="shrink-0 font-mono">{progress?.percent ?? 0}%</span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                 <div
@@ -848,32 +1138,40 @@ const SudachiStatusCard: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => void window.aozoraApi.cancelSudachiDownload()}
+                onClick={() => void window.aozoraApi.cancelMorphemeInstall()}
                 className="text-[10px] text-rose-300 underline hover:text-rose-200"
               >
-                {isJa ? 'ダウンロードを中止' : 'Cancel download'}
+                {isJa ? '中止' : 'Cancel'}
               </button>
             </div>
           ) : (
             <button
               type="button"
-              onClick={() => void handleDownload()}
+              onClick={() => void handleInstall()}
               className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
             >
               <Download className="h-3.5 w-3.5" />
               {isJa
-                ? 'SudachiDict full をダウンロード (121MB)'
-                : 'Download SudachiDict full (121 MB)'}
+                ? (selectedMeta.downloadLabelJa ?? '辞書をダウンロード')
+                : (selectedMeta.downloadLabelEn ?? 'Download')}
             </button>
           )}
         </div>
       )}
 
-      {status?.hasDictionary && !status?.hasBinary && (
-        <p className="text-[10px] leading-snug text-amber-300">
+      {selectedItem && !selectedItem.available && !selectedItem.canDownload && selectedItem.detailNote && (
+        <p className="text-[10px] leading-snug text-amber-300">{selectedItem.detailNote}</p>
+      )}
+
+      {selectedItem?.available && selectedItem.detailNote && (
+        <p className="text-[10px] leading-snug text-slate-400">{selectedItem.detailNote}</p>
+      )}
+
+      {selectedItem && !selectedItem.available && (
+        <p className="text-[10px] text-slate-500">
           {isJa
-            ? '※ 辞書は導入済みですが sudachi バイナリが見つからないため kuromoji で動作中です（リリース版には自動同梱されます）。'
-            : 'Dictionary installed, but sudachi binary not found (bundled automatically in release builds).'}
+            ? '※ 未導入の間は自動で kuromoji（内蔵）へフォールバックします。'
+            : 'Automatically falls back to built-in kuromoji until installed.'}
         </p>
       )}
 

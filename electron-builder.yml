@@ -22,6 +22,10 @@ extraResources:
     to: sudachi
     filter:
       - "**/*"
+  - from: resources/vibrato
+    to: vibrato
+    filter:
+      - "**/*"
 
 win:
   icon: build/icon.png

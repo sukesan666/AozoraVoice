@@ -4,8 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import ffmpegPath from 'ffmpeg-static';
-import { applyDictionary } from '../../src/shared/aozoraParser';
+import { applyPreparedDictionary, prepareDictionary } from '../../src/shared/aozoraParser';
 import { getEnginePreset } from '../../src/shared/ttsEngines';
+import { resolveVoiceForLanguage } from '../../src/shared/ttsVoiceMatcher';
 import type {
   ExportAudiobookRequest,
   ExportAudiobookResult,
@@ -371,110 +372,148 @@ export async function exportAudiobook(
     format: WavFormatInfo;
   }
 
-  const synthesized: SynthesizedItem[] = [];
+  const synthesized: SynthesizedItem[] = new Array(doc.lines.length);
+  const preparedDictionary = prepareDictionary(dictionary);
+  const concurrency =
+    voiceSettings.engine === 'edge-tts' || voiceSettings.engine === 'openai-tts'
+      ? 4
+      : voiceSettings.engine === 'google-tts'
+        ? 2
+        : 1;
 
   try {
-    // 1. 全行の音声合成（キャッシュ優先）
-    for (let i = 0; i < doc.lines.length; i++) {
-      if (activeExportCancelled) {
+    // 1. 全行の音声合成（キャッシュ優先・クラウド系エンジンは安全な並列数で高速合成）
+    let nextIndex = 0;
+    let completedCount = 0;
+    let firstError: unknown = null;
+
+    const worker = async () => {
+      while (true) {
+        if (activeExportCancelled || firstError) return;
+        const i = nextIndex++;
+        if (i >= doc.lines.length) return;
+
+        const line = doc.lines[i];
+        const charVoice = line.character ? voiceSettings.characterVoiceMap?.[line.character] : undefined;
+        const rawVoiceId =
+          line.voiceIdOverride ??
+          charVoice ??
+          (line.type === 'dialogue' && voiceSettings.dialogueVoiceId
+            ? voiceSettings.dialogueVoiceId
+            : voiceSettings.voiceId);
+
+        const useTranslation = req.speechSource === 'translation';
+        const translatedText = line.translations?.[req.translationLang]?.trim();
+        const voiceId =
+          useTranslation && translatedText
+            ? resolveVoiceForLanguage(voiceSettings.engine, rawVoiceId, req.translationLang)
+            : rawVoiceId;
+        usedVoiceIds.add(voiceId);
+
+        const baseReading =
+          useTranslation && translatedText
+            ? translatedText
+            : (line.customReadingText ?? line.readingText);
+        const textToSpeak = useTranslation
+          ? baseReading
+          : applyPreparedDictionary(baseReading, preparedDictionary);
+
+        const hash = computeCacheKey([
+          voiceSettings.engine,
+          req.engineBaseUrl ?? '',
+          voiceId,
+          voiceSettings.speedScale,
+          voiceSettings.pitchScale,
+          voiceSettings.intonationScale,
+          voiceSettings.volumeScale,
+          voiceSettings.styleWeight,
+          textToSpeak,
+        ]);
+        const cachedWavPath = path.join(cacheDir, `${hash}.wav`);
+
+        let wavBuf: Buffer;
+        let hit = false;
+        try {
+          wavBuf = await fs.readFile(cachedWavPath);
+          hit = true;
+          cachedHits++;
+        } catch {
+          if (activeExportCancelled || firstError) return;
+          try {
+            const res = await synthesizeSpeech(
+              {
+                engine: voiceSettings.engine,
+                baseUrl: req.engineBaseUrl,
+                text: textToSpeak,
+                voiceId,
+                speedScale: voiceSettings.speedScale,
+                pitchScale: voiceSettings.pitchScale,
+                intonationScale: voiceSettings.intonationScale,
+                volumeScale: voiceSettings.volumeScale,
+                styleWeight: voiceSettings.styleWeight,
+              },
+              auth,
+            );
+            wavBuf = Buffer.from(res.audioBase64, 'base64');
+            await fs.writeFile(cachedWavPath, wavBuf);
+          } catch (err) {
+            if (!firstError) firstError = err;
+            return;
+          }
+        }
+
+        const wavFormat = parseWavHeader(wavBuf);
+        const pauseAfterMs =
+          i === doc.lines.length - 1
+            ? 500
+            : line.type === 'chapter'
+              ? voiceSettings.pauseChapterMs
+              : line.isParagraphEnd
+                ? voiceSettings.pauseParagraphMs
+                : voiceSettings.pauseSentenceMs;
+
+        synthesized[i] = {
+          line,
+          wavPath: cachedWavPath,
+          durationMs: wavFormat.durationMs,
+          pauseAfterMs,
+          format: wavFormat,
+        };
+
+        completedCount++;
         onProgress({
-          phase: 'cancelled',
-          current: i,
+          phase: 'synthesizing',
+          current: completedCount,
           total: doc.lines.length,
           cachedHits,
-          message: '書き出しをキャンセルしました（生成済みの行はキャッシュに保存されています）。',
+          message: `${completedCount} / ${doc.lines.length} 行目を${hit ? 'キャッシュから再利用' : '音声合成'}しました`,
         });
-        return {
-          success: false,
-          cancelled: true,
-          outputDir: req.outputDir,
-          audioFiles: [],
-          totalDurationMs: 0,
-          cachedHits,
-        };
       }
+    };
 
-      const line = doc.lines[i];
-      const charVoice = line.character ? voiceSettings.characterVoiceMap?.[line.character] : undefined;
-      const voiceId =
-        line.voiceIdOverride ??
-        charVoice ??
-        (line.type === 'dialogue' && voiceSettings.dialogueVoiceId
-          ? voiceSettings.dialogueVoiceId
-          : voiceSettings.voiceId);
-      usedVoiceIds.add(voiceId);
+    const workerCount = Math.min(concurrency, doc.lines.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-      const useTranslation = req.speechSource === 'translation';
-      const translatedText = line.translations?.[req.translationLang]?.trim();
-      const baseReading =
-        useTranslation && translatedText
-          ? translatedText
-          : (line.customReadingText ?? line.readingText);
-      const textToSpeak = useTranslation ? baseReading : applyDictionary(baseReading, dictionary);
+    if (firstError) {
+      throw firstError;
+    }
 
-      const hash = computeCacheKey([
-        voiceSettings.engine,
-        req.engineBaseUrl ?? '',
-        voiceId,
-        voiceSettings.speedScale,
-        voiceSettings.pitchScale,
-        voiceSettings.intonationScale,
-        voiceSettings.volumeScale,
-        voiceSettings.styleWeight,
-        textToSpeak,
-      ]);
-      const cachedWavPath = path.join(cacheDir, `${hash}.wav`);
-
-      let wavBuf: Buffer;
-      let hit = false;
-      try {
-        wavBuf = await fs.readFile(cachedWavPath);
-        hit = true;
-        cachedHits++;
-      } catch {
-        const res = await synthesizeSpeech(
-          {
-            engine: voiceSettings.engine,
-            baseUrl: req.engineBaseUrl,
-            text: textToSpeak,
-            voiceId,
-            speedScale: voiceSettings.speedScale,
-            pitchScale: voiceSettings.pitchScale,
-            intonationScale: voiceSettings.intonationScale,
-            volumeScale: voiceSettings.volumeScale,
-            styleWeight: voiceSettings.styleWeight,
-          },
-          auth,
-        );
-        wavBuf = Buffer.from(res.audioBase64, 'base64');
-        await fs.writeFile(cachedWavPath, wavBuf);
-      }
-
-      const wavFormat = parseWavHeader(wavBuf);
-      const pauseAfterMs =
-        i === doc.lines.length - 1
-          ? 500
-          : line.type === 'chapter'
-            ? voiceSettings.pauseChapterMs
-            : line.isParagraphEnd
-              ? voiceSettings.pauseParagraphMs
-              : voiceSettings.pauseSentenceMs;
-
-      synthesized.push({
-        line,
-        wavPath: cachedWavPath,
-        durationMs: wavFormat.durationMs,
-        pauseAfterMs,
-        format: wavFormat,
-      });
-
+    if (activeExportCancelled) {
       onProgress({
-        phase: 'synthesizing',
-        current: i + 1,
+        phase: 'cancelled',
+        current: completedCount,
         total: doc.lines.length,
         cachedHits,
-        message: `${i + 1} / ${doc.lines.length} 行目を${hit ? 'キャッシュから再利用' : '音声合成'}しました`,
+        message: '書き出しをキャンセルしました（生成済みの行はキャッシュに保存されています）。',
       });
+      return {
+        success: false,
+        cancelled: true,
+        outputDir: req.outputDir,
+        audioFiles: [],
+        totalDurationMs: 0,
+        cachedHits,
+      };
     }
 
     // 2. タイムライン計算（字幕 & チャプター用）＆無音WAV準備

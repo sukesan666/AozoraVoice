@@ -1,8 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, X } from 'lucide-react';
 import { applyDictionary } from '@shared/aozoraParser';
+import type { ImportedDictionaryItem } from '@shared/dictionaryIO';
 import { MENU_MESSAGES } from '@shared/locales';
-import { DEFAULT_ENGINE_URLS, getEnginePreset, type TtsEngineId } from '@shared/ttsEngines';
+import { getLocalizedEngineName } from '@shared/ttsEngineLocales';
+import {
+  DEFAULT_ENGINE_URLS,
+  getEnginePreset,
+  TTS_ENGINE_PRESETS,
+  type TtsEngineId,
+} from '@shared/ttsEngines';
+import {
+  filterVoicesForCast,
+  isAutoLanguageFollowEngine,
+  resolveVoiceForLanguage,
+} from '@shared/ttsVoiceMatcher';
 import type {
   AiSettingsPublic,
   AiTaskProgressEvent,
@@ -34,6 +46,102 @@ type NoticePayload =
 
 const DISPLAY_SETTINGS_KEY = 'aozora-voice:display-settings';
 const BOOKMARKS_STORAGE_KEY = 'aozora-voice:bookmarks';
+const VOICE_SETTINGS_KEY = 'aozora-voice:voice-settings';
+const ENGINE_URLS_KEY = 'aozora-voice:engine-urls';
+const DICTIONARY_STORAGE_KEY = 'aozora-voice:dictionary';
+const LAST_OPENED_BOOK_KEY = 'aozora-voice:last-opened-book';
+
+type LastOpenedBook =
+  | { kind: 'library'; id: string }
+  | { kind: 'url'; url: string }
+  | { kind: 'demo' };
+
+function loadLastOpenedBook(): LastOpenedBook | null {
+  try {
+    const raw = localStorage.getItem(LAST_OPENED_BOOK_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastOpenedBook>;
+    if (parsed.kind === 'library' && typeof parsed.id === 'string' && parsed.id) {
+      return { kind: 'library', id: parsed.id };
+    }
+    if (parsed.kind === 'url' && typeof parsed.url === 'string' && parsed.url) {
+      return { kind: 'url', url: parsed.url };
+    }
+    if (parsed.kind === 'demo') {
+      return { kind: 'demo' };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastOpenedBook(entry: LastOpenedBook) {
+  try {
+    localStorage.setItem(LAST_OPENED_BOOK_KEY, JSON.stringify(entry));
+  } catch {
+    // 無視
+  }
+}
+
+const VALID_ENGINE_IDS = new Set<string>(TTS_ENGINE_PRESETS.map((p) => p.id));
+
+function loadEngineUrls(): Record<TtsEngineId, string> {
+  try {
+    const raw = localStorage.getItem(ENGINE_URLS_KEY);
+    if (!raw) return { ...DEFAULT_ENGINE_URLS };
+    const parsed = JSON.parse(raw) as Partial<Record<TtsEngineId, string>>;
+    return { ...DEFAULT_ENGINE_URLS, ...parsed };
+  } catch {
+    return { ...DEFAULT_ENGINE_URLS };
+  }
+}
+
+function loadVoiceSettings(): TtsVoiceSettings {
+  try {
+    const raw = localStorage.getItem(VOICE_SETTINGS_KEY);
+    if (!raw) return DEFAULT_VOICE_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<TtsVoiceSettings>;
+    const engine =
+      typeof parsed.engine === 'string' && VALID_ENGINE_IDS.has(parsed.engine)
+        ? (parsed.engine as TtsEngineId)
+        : DEFAULT_VOICE_SETTINGS.engine;
+    return {
+      ...DEFAULT_VOICE_SETTINGS,
+      ...parsed,
+      engine,
+      characterVoiceMap: {},
+    };
+  } catch {
+    return DEFAULT_VOICE_SETTINGS;
+  }
+}
+
+function loadDictionary(): DictionaryEntry[] {
+  try {
+    const raw = localStorage.getItem(DICTIONARY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is DictionaryEntry =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.surface === 'string' &&
+          typeof item.reading === 'string' &&
+          (item.romaji === undefined || typeof item.romaji === 'string'),
+      )
+      .map((item) => ({
+        id: item.id,
+        surface: item.surface,
+        reading: item.reading,
+        ...(item.romaji?.trim() ? { romaji: item.romaji.trim() } : {}),
+      }));
+  } catch {
+    return [];
+  }
+}
 
 function loadBookmarkForDoc(docId: string): number | null {
   try {
@@ -121,14 +229,16 @@ function base64ToBlobUrl(base64: string, mimeType: string): string {
 
 export default function App() {
   const { locale, t } = useI18n();
-  const [engineUrls, setEngineUrls] = useState<Record<TtsEngineId, string>>({
-    ...DEFAULT_ENGINE_URLS,
-  });
-  const [voiceSettings, setVoiceSettings] = useState<TtsVoiceSettings>(DEFAULT_VOICE_SETTINGS);
-  const [engineStatus, setEngineStatus] = useState<TtsEngineStatus>({
-    engine: 'voicevox',
-    connected: false,
-    baseUrl: DEFAULT_ENGINE_URLS.voicevox,
+  const [engineUrls, setEngineUrls] = useState<Record<TtsEngineId, string>>(loadEngineUrls);
+  const [voiceSettings, setVoiceSettings] = useState<TtsVoiceSettings>(loadVoiceSettings);
+  const [engineStatus, setEngineStatus] = useState<TtsEngineStatus>(() => {
+    const initialVoice = loadVoiceSettings();
+    const initialUrls = loadEngineUrls();
+    return {
+      engine: initialVoice.engine,
+      connected: false,
+      baseUrl: initialUrls[initialVoice.engine] ?? DEFAULT_ENGINE_URLS[initialVoice.engine],
+    };
   });
   const [voices, setVoices] = useState<TtsVoiceOption[]>([]);
   const [checkingEngine, setCheckingEngine] = useState(false);
@@ -138,6 +248,40 @@ export default function App() {
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [errorMessage, setErrorMessage] = useState<NoticePayload>(null);
   const [infoMessage, setInfoMessage] = useState<NoticePayload>(null);
+  const [errorCountdown, setErrorCountdown] = useState<number>(10);
+  const [infoCountdown, setInfoCountdown] = useState<number>(10);
+
+  useEffect(() => {
+    if (!errorMessage) return;
+    setErrorCountdown(10);
+    const id = window.setInterval(() => {
+      setErrorCountdown((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(id);
+          setErrorMessage(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [errorMessage]);
+
+  useEffect(() => {
+    if (!infoMessage) return;
+    setInfoCountdown(10);
+    const id = window.setInterval(() => {
+      setInfoCountdown((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(id);
+          setInfoMessage(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [infoMessage]);
 
   const renderNotice = (payload: NoticePayload): string | null => {
     if (!payload) return null;
@@ -145,7 +289,8 @@ export default function App() {
     return t(payload.key, payload.params);
   };
 
-  const [dictionary, setDictionary] = useState<DictionaryEntry[]>([]);
+  const [dictionary, setDictionary] = useState<DictionaryEntry[]>(loadDictionary);
+  const [morphemeRevision, setMorphemeRevision] = useState(0);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(loadDisplaySettings);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
@@ -179,6 +324,7 @@ export default function App() {
   const pendingNextIndexRef = useRef<number | null>(null);
   const pausedNextIndexRef = useRef<number | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const inFlightAudioRef = useRef<Map<string, Promise<string>>>(new Map());
   const MAX_AUDIO_CACHE_SIZE = 150;
   const repeatSingleLineRef = useRef(repeatSingleLine);
   const playingIndexRef = useRef<number | null>(playingIndex);
@@ -193,6 +339,7 @@ export default function App() {
   const clearAudioCache = useCallback(() => {
     audioCacheRef.current.forEach((blobUrl) => URL.revokeObjectURL(blobUrl));
     audioCacheRef.current.clear();
+    inFlightAudioRef.current.clear();
   }, []);
 
   // 最新の状態を非同期再生ループから参照するための Ref
@@ -203,6 +350,7 @@ export default function App() {
   const speechSourceRef = useRef<'original' | 'translation'>(speechSource);
   const translationLangRef = useRef<string>(displaySettings.translationLang);
   const charactersRef = useRef<CastCharacter[]>(characters);
+  const voicesRef = useRef<TtsVoiceOption[]>(voices);
 
   documentRef.current = document;
   voiceSettingsRef.current = voiceSettings;
@@ -211,6 +359,7 @@ export default function App() {
   speechSourceRef.current = speechSource;
   translationLangRef.current = displaySettings.translationLang;
   charactersRef.current = characters;
+  voicesRef.current = voices;
 
   const handleDisplaySettingsChange = useCallback((next: DisplaySettings) => {
     setDisplaySettings(next);
@@ -268,17 +417,22 @@ export default function App() {
     };
   }, []);
 
+  const refreshEngineReqIdRef = useRef(0);
+
   const refreshEngine = useCallback(async (targetEngine?: TtsEngineId, targetUrl?: string) => {
+    const reqId = ++refreshEngineReqIdRef.current;
     const engine = targetEngine ?? voiceSettingsRef.current.engine;
     const baseUrl = targetUrl ?? engineUrlsRef.current[engine];
     setCheckingEngine(true);
 
     try {
       const status = await window.aozoraApi.checkTtsEngine(engine, baseUrl);
+      if (reqId !== refreshEngineReqIdRef.current) return;
       setEngineStatus(status);
 
       if (status.connected) {
         const list = await window.aozoraApi.getTtsVoices(engine, baseUrl);
+        if (reqId !== refreshEngineReqIdRef.current) return;
         setVoices(list);
 
         if (list.length > 0) {
@@ -299,6 +453,7 @@ export default function App() {
         setVoices([]);
       }
     } catch (err) {
+      if (reqId !== refreshEngineReqIdRef.current) return;
       setVoices([]);
       setEngineStatus({
         engine,
@@ -307,7 +462,9 @@ export default function App() {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setCheckingEngine(false);
+      if (reqId === refreshEngineReqIdRef.current) {
+        setCheckingEngine(false);
+      }
     }
   }, []);
 
@@ -340,6 +497,7 @@ export default function App() {
         lastLineIndex: playingIndexRef.current ?? bookmarkIndexRef.current ?? undefined,
       };
       await window.aozoraApi.saveLibraryBook(project);
+      saveLastOpenedBook({ kind: 'library', id: project.id });
       setHasUnsavedChanges(false);
       await refreshLibrary();
       setInfoMessage({ key: 'notice.savedLibrary', params: { title: doc.title } });
@@ -382,24 +540,142 @@ export default function App() {
     return () => unsub();
   }, [saveCurrentToLibrary]);
 
-  // 起動時に初期エンジン接続確認・AI設定ロード・ライブラリ一覧・オフラインデモ自動ロード
+  // 左側パネルの音声設定・接続先URL・読み辞書を自動永続化（作品切替や再起動でも保持）
   useEffect(() => {
-    void refreshEngine('voicevox', DEFAULT_ENGINE_URLS.voicevox);
+    try {
+      const { characterVoiceMap: _omit, ...persistable } = voiceSettings;
+      localStorage.setItem(VOICE_SETTINGS_KEY, JSON.stringify(persistable));
+    } catch {
+      // 無視
+    }
+  }, [voiceSettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ENGINE_URLS_KEY, JSON.stringify(engineUrls));
+    } catch {
+      // 無視
+    }
+  }, [engineUrls]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DICTIONARY_STORAGE_KEY, JSON.stringify(dictionary));
+    } catch {
+      // 無視
+    }
+  }, [dictionary]);
+
+  // 「翻訳を読む」モード切替・翻訳言語変更時に、Google TTS / Microsoft Edge TTS / Voiceger の話者を自動追従
+  const prevAutoLangKeyRef = useRef<string>(`${speechSource}:${displaySettings.translationLang}`);
+  useEffect(() => {
+    const nextKey = `${speechSource}:${displaySettings.translationLang}`;
+    const targetLang = speechSource === 'translation' ? displaySettings.translationLang : 'ja';
+    const keyChanged = prevAutoLangKeyRef.current !== nextKey;
+    prevAutoLangKeyRef.current = nextKey;
+
+    // 翻訳を読むモード中はエンジン・話者一覧が変わったときも追従し、日本語モードへ戻したときも日本語へ戻す
+    if (!keyChanged && speechSource !== 'translation') {
+      return;
+    }
+
+    setVoiceSettings((prev) => {
+      if (!isAutoLanguageFollowEngine(prev.engine, prev.voiceId, voices)) {
+        return prev;
+      }
+      const nextVoiceId = resolveVoiceForLanguage(prev.engine, prev.voiceId, targetLang, voices);
+      const nextDialogueId = prev.dialogueVoiceId
+        ? resolveVoiceForLanguage(prev.engine, prev.dialogueVoiceId, targetLang, voices)
+        : null;
+      if (nextVoiceId === prev.voiceId && nextDialogueId === prev.dialogueVoiceId) {
+        return prev;
+      }
+      return {
+        ...prev,
+        voiceId: nextVoiceId,
+        dialogueVoiceId: nextDialogueId,
+      };
+    });
+  }, [speechSource, displaySettings.translationLang, voices]);
+
+  // 起動時に初期エンジン接続確認・AI設定ロード・ライブラリ一覧・前回開いていた本の自動復元
+  useEffect(() => {
+    const initialEngine = voiceSettingsRef.current.engine;
+    const initialUrl = engineUrlsRef.current[initialEngine] ?? DEFAULT_ENGINE_URLS[initialEngine];
+    void refreshEngine(initialEngine, initialUrl);
     void (async () => {
+      setLoadingDoc(true);
       try {
-        const [demo, ai, libs] = await Promise.all([
-          window.aozoraApi.loadBuiltInDemo(),
+        const [ai, libs] = await Promise.all([
           window.aozoraApi.getAiSettings(),
           window.aozoraApi.listLibraryBooks(),
         ]);
-        setDocument(demo);
-        const demoBm = loadBookmarkForDoc(demo.id);
-        setBookmarkIndex(demoBm !== null && demoBm < demo.lines.length ? demoBm : null);
         setAiSettings(ai);
         setLibraryBooks(libs);
+
+        const lastBook = loadLastOpenedBook();
+        let restored = false;
+
+        if (lastBook?.kind === 'library' && libs.some((b) => b.id === lastBook.id)) {
+          try {
+            const project = await window.aozoraApi.loadLibraryBook(lastBook.id);
+            setDocument(project.document);
+            const rawBm =
+              typeof project.lastLineIndex === 'number'
+                ? project.lastLineIndex
+                : loadBookmarkForDoc(project.document.id);
+            setBookmarkIndex(
+              rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
+            );
+            setCharacters(project.characters ?? []);
+            if (project.dictionary && project.dictionary.length > 0) {
+              setDictionary((prev) => {
+                const existing = new Set(prev.map((d) => d.surface));
+                const merged = [...prev];
+                for (const entry of project.dictionary) {
+                  if (!existing.has(entry.surface)) {
+                    existing.add(entry.surface);
+                    merged.push(entry);
+                  }
+                }
+                return merged;
+              });
+            }
+            setVoiceSettings((prev) => ({
+              ...prev,
+              characterVoiceMap:
+                !project.engine || project.engine === prev.engine
+                  ? (project.characterVoiceMap ?? {})
+                  : {},
+            }));
+            restored = true;
+          } catch {
+            // ライブラリ復元失敗時はフォールバック
+          }
+        } else if (lastBook?.kind === 'url') {
+          try {
+            const doc = await window.aozoraApi.loadFromUrl(lastBook.url);
+            setDocument(doc);
+            const urlBm = loadBookmarkForDoc(doc.id);
+            setBookmarkIndex(urlBm !== null && urlBm < doc.lines.length ? urlBm : null);
+            restored = true;
+          } catch {
+            // オフライン等でURL復元失敗時はオフラインデモへフォールバック
+          }
+        }
+
+        if (!restored) {
+          const demo = await window.aozoraApi.loadBuiltInDemo();
+          setDocument(demo);
+          const demoBm = loadBookmarkForDoc(demo.id);
+          setBookmarkIndex(demoBm !== null && demoBm < demo.lines.length ? demoBm : null);
+        }
+
         setHasUnsavedChanges(false);
       } catch {
         // 初期化失敗時は空のままにする
+      } finally {
+        setLoadingDoc(false);
       }
     })();
 
@@ -469,10 +745,19 @@ export default function App() {
     async (line: ScriptLine): Promise<string> => {
       const settings = voiceSettingsRef.current;
       const baseUrl = engineUrlsRef.current[settings.engine];
-      const voiceId = resolveVoiceId(line, settings);
-
       const useTranslation = speechSourceRef.current === 'translation';
       const translatedText = line.translations?.[translationLangRef.current]?.trim();
+      const rawVoiceId = resolveVoiceId(line, settings);
+      const voiceId =
+        useTranslation && translatedText
+          ? resolveVoiceForLanguage(
+              settings.engine,
+              rawVoiceId,
+              translationLangRef.current,
+              voicesRef.current,
+            )
+          : rawVoiceId;
+
       const baseReading =
         useTranslation && translatedText
           ? translatedText
@@ -496,29 +781,41 @@ export default function App() {
       const cached = audioCacheRef.current.get(cacheKey);
       if (cached) return cached;
 
-      const res = await window.aozoraApi.synthesizeSpeech({
-        engine: settings.engine,
-        baseUrl,
-        text: textToSpeak,
-        voiceId,
-        speedScale: settings.speedScale,
-        pitchScale: settings.pitchScale,
-        intonationScale: settings.intonationScale,
-        volumeScale: settings.volumeScale,
-        styleWeight: settings.styleWeight,
-      });
+      const inFlight = inFlightAudioRef.current.get(cacheKey);
+      if (inFlight) return inFlight;
 
-      const blobUrl = base64ToBlobUrl(res.audioBase64, res.mimeType);
-      if (audioCacheRef.current.size >= MAX_AUDIO_CACHE_SIZE) {
-        const oldestKey = audioCacheRef.current.keys().next().value;
-        if (oldestKey !== undefined) {
-          const oldestUrl = audioCacheRef.current.get(oldestKey);
-          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-          audioCacheRef.current.delete(oldestKey);
+      const promise = (async () => {
+        const res = await window.aozoraApi.synthesizeSpeech({
+          engine: settings.engine,
+          baseUrl,
+          text: textToSpeak,
+          voiceId,
+          speedScale: settings.speedScale,
+          pitchScale: settings.pitchScale,
+          intonationScale: settings.intonationScale,
+          volumeScale: settings.volumeScale,
+          styleWeight: settings.styleWeight,
+        });
+
+        const blobUrl = base64ToBlobUrl(res.audioBase64, res.mimeType);
+        if (audioCacheRef.current.size >= MAX_AUDIO_CACHE_SIZE) {
+          const oldestKey = audioCacheRef.current.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldestUrl = audioCacheRef.current.get(oldestKey);
+            if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+            audioCacheRef.current.delete(oldestKey);
+          }
         }
+        audioCacheRef.current.set(cacheKey, blobUrl);
+        return blobUrl;
+      })();
+
+      inFlightAudioRef.current.set(cacheKey, promise);
+      try {
+        return await promise;
+      } finally {
+        inFlightAudioRef.current.delete(cacheKey);
       }
-      audioCacheRef.current.set(cacheKey, blobUrl);
-      return blobUrl;
     },
     [resolveVoiceId],
   );
@@ -545,8 +842,14 @@ export default function App() {
         setBookmarkIndex(index);
         saveBookmarkForDoc(doc.id, index);
 
-        if (continuous && !repeatSingleLineRef.current && index + 1 < doc.lines.length) {
-          void getOrSynthesizeAudioUrl(doc.lines[index + 1]).catch(() => {});
+        if (continuous && !repeatSingleLineRef.current) {
+          // 次の2行先までバックグラウンド先読みして文間の待ちを最小化
+          if (index + 1 < doc.lines.length) {
+            void getOrSynthesizeAudioUrl(doc.lines[index + 1]).catch(() => {});
+          }
+          if (index + 2 < doc.lines.length) {
+            void getOrSynthesizeAudioUrl(doc.lines[index + 2]).catch(() => {});
+          }
         }
 
         const audio = new Audio(audioUrl);
@@ -599,7 +902,10 @@ export default function App() {
       } catch (err) {
         if (sessionId !== playSessionRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
-        const engineName = getEnginePreset(voiceSettingsRef.current.engine).name;
+        const engineName = getLocalizedEngineName(
+          getEnginePreset(voiceSettingsRef.current.engine),
+          locale,
+        );
         setErrorMessage({ key: 'notice.ttsError', params: { engine: engineName, error: msg } });
         stopPlayback();
       }
@@ -741,7 +1047,8 @@ export default function App() {
     });
 
     try {
-      const res = await window.aozoraApi.runAutoCast(document);
+      const castTargetLang = locale !== 'ja' ? locale : displaySettings.translationLang;
+      const res = await window.aozoraApi.runAutoCast(document, castTargetLang);
       if (documentRef.current?.id !== sourceDocId) {
         return;
       }
@@ -784,19 +1091,22 @@ export default function App() {
   };
 
   const handleAutoAssignVoices = () => {
-    if (voices.length === 0 || characters.length === 0) return;
+    const activeLang =
+      speechSource === 'translation' ? displaySettings.translationLang : 'ja';
+    const castVoices = filterVoicesForCast(voiceSettings.engine, voices, activeLang);
+    if (castVoices.length === 0 || characters.length === 0) return;
     // ナレーターの声を除外しつつ、なるべく異なる話者名を割り当てる
     const narratorVoiceId = voiceSettings.voiceId;
     const uniqueBySpeaker: TtsVoiceOption[] = [];
     const seenSpeakers = new Set<string>();
-    for (const v of voices) {
+    for (const v of castVoices) {
       if (v.id === narratorVoiceId) continue;
       if (!seenSpeakers.has(v.speakerName)) {
         seenSpeakers.add(v.speakerName);
         uniqueBySpeaker.push(v);
       }
     }
-    const pool = uniqueBySpeaker.length > 0 ? uniqueBySpeaker : voices;
+    const pool = uniqueBySpeaker.length > 0 ? uniqueBySpeaker : castVoices;
 
     const nextMap: Record<string, string> = {};
     characters.forEach((ch, idx) => {
@@ -932,7 +1242,6 @@ export default function App() {
     const savedBm = loadBookmarkForDoc(doc.id);
     setBookmarkIndex(savedBm !== null && savedBm < doc.lines.length ? savedBm : null);
     setCharacters([]);
-    setDictionary([]);
     setVoiceSettings((prev) => ({ ...prev, characterVoiceMap: {} }));
     setHasUnsavedChanges(markUnsaved);
   };
@@ -953,6 +1262,7 @@ export default function App() {
       try {
         const doc = await window.aozoraApi.loadFromUrl(url);
         resetForNewDocument(doc, false);
+        saveLastOpenedBook({ kind: 'url', url });
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'URLの読み込みに失敗しました。');
       } finally {
@@ -985,6 +1295,7 @@ export default function App() {
       try {
         const doc = await window.aozoraApi.loadBuiltInDemo();
         resetForNewDocument(doc, false);
+        saveLastOpenedBook({ kind: 'demo' });
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'デモの読み込みに失敗しました。');
       } finally {
@@ -1011,22 +1322,32 @@ export default function App() {
           rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
         );
         setCharacters(project.characters ?? []);
-        setDictionary(project.dictionary ?? []);
+        if (project.dictionary && project.dictionary.length > 0) {
+          setDictionary((prev) => {
+            const existing = new Set(prev.map((d) => d.surface));
+            const merged = [...prev];
+            for (const entry of project.dictionary) {
+              if (!existing.has(entry.surface)) {
+                existing.add(entry.surface);
+                merged.push(entry);
+              }
+            }
+            return merged;
+          });
+        }
         setVoiceSettings((prev) => ({
           ...prev,
-          engine: project.engine ?? prev.engine,
-          voiceId: project.voiceId ?? prev.voiceId,
-          dialogueVoiceId: project.dialogueVoiceId ?? null,
-          characterVoiceMap: project.characterVoiceMap ?? {},
+          characterVoiceMap:
+            !project.engine || project.engine === prev.engine
+              ? (project.characterVoiceMap ?? {})
+              : {},
         }));
         setHasUnsavedChanges(false);
+        saveLastOpenedBook({ kind: 'library', id: project.id });
         setInfoMessage({
           key: 'notice.openedLibrary',
           params: { title: project.document.title },
         });
-        if (project.engine && project.engine !== voiceSettingsRef.current.engine) {
-          void refreshEngine(project.engine, engineUrlsRef.current[project.engine]);
-        }
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
       } finally {
@@ -1097,10 +1418,16 @@ export default function App() {
     setHasUnsavedChanges(true);
   };
 
-  const handleAddDictionary = (surface: string, reading: string) => {
+  const handleAddDictionary = (surface: string, reading: string, romaji?: string) => {
+    const trimmedRomaji = romaji?.trim();
     setDictionary((prev) => [
       ...prev,
-      { id: `dict-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, surface, reading },
+      {
+        id: `dict-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        surface,
+        reading,
+        ...(trimmedRomaji ? { romaji: trimmedRomaji } : {}),
+      },
     ]);
     setHasUnsavedChanges(true);
   };
@@ -1108,6 +1435,45 @@ export default function App() {
   const handleRemoveDictionary = (id: string) => {
     setDictionary((prev) => prev.filter((item) => item.id !== id));
     setHasUnsavedChanges(true);
+  };
+
+  const handleImportDictionary = (items: ImportedDictionaryItem[]) => {
+    if (items.length === 0) return;
+    let added = 0;
+    let updated = 0;
+    setDictionary((prev) => {
+      const next = [...prev];
+      const bySurface = new Map<string, number>();
+      next.forEach((e, idx) => bySurface.set(e.surface, idx));
+
+      for (const item of items) {
+        const existingIdx = bySurface.get(item.surface);
+        if (existingIdx !== undefined) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            reading: item.reading,
+            romaji: item.romaji,
+          };
+          updated++;
+        } else {
+          bySurface.set(item.surface, next.length);
+          next.push({
+            id: `dict-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            surface: item.surface,
+            reading: item.reading,
+            ...(item.romaji ? { romaji: item.romaji } : {}),
+          });
+          added++;
+        }
+      }
+      return next;
+    });
+    setHasUnsavedChanges(true);
+    setInfoMessage(
+      locale === 'ja'
+        ? `辞書を取り込みました（新規 ${added}件 / 更新 ${updated}件）`
+        : `Imported dictionary (${added} added, ${updated} updated)`,
+    );
   };
 
   return (
@@ -1118,13 +1484,18 @@ export default function App() {
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{renderNotice(errorMessage)}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setErrorMessage(null)}
-            className="rounded p-0.5 text-rose-300 hover:bg-rose-900"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="font-mono text-[11px] tabular-nums text-rose-300/80">
+              {errorCountdown}s
+            </span>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="rounded p-0.5 text-rose-300 hover:bg-rose-900"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1161,13 +1532,18 @@ export default function App() {
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>{renderNotice(infoMessage)}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setInfoMessage(null)}
-            className="rounded p-0.5 text-emerald-300 hover:bg-emerald-900"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="font-mono text-[11px] tabular-nums text-emerald-300/80">
+              {infoCountdown}s
+            </span>
+            <button
+              type="button"
+              onClick={() => setInfoMessage(null)}
+              className="rounded p-0.5 text-emerald-300 hover:bg-emerald-900"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1186,6 +1562,7 @@ export default function App() {
             dictionary={dictionary}
             onAddDictionary={handleAddDictionary}
             onRemoveDictionary={handleRemoveDictionary}
+            onImportDictionary={handleImportDictionary}
             onLoadUrl={handleLoadUrl}
             onLoadLocalFile={handleLoadLocalFile}
             onLoadDemo={handleLoadDemo}
@@ -1211,10 +1588,13 @@ export default function App() {
             hasDocument={document !== null}
             libraryBooks={libraryBooks}
             currentDocumentId={document?.id}
+            currentDocumentTitle={document?.title}
             onOpenLibraryBook={handleOpenLibraryBook}
             onDeleteLibraryBook={(id) => void handleDeleteLibraryBook(id)}
             onOpenAozoraBrowser={() => setBrowserModalOpen(true)}
             showSamples={displaySettings.showSamples ?? true}
+            speechSource={speechSource}
+            onMorphemeEngineChanged={() => setMorphemeRevision((v) => v + 1)}
           />
         )}
 
@@ -1243,6 +1623,8 @@ export default function App() {
           onOpenExportModal={() => setExportModalOpen(true)}
           hasUnsavedChanges={hasUnsavedChanges}
           savingLibrary={savingLibrary}
+          loadingDoc={loadingDoc}
+          morphemeRevision={morphemeRevision}
           onSaveToLibrary={() => void saveCurrentToLibrary()}
           onOpenHelp={() => setHelpModalOpen(true)}
         />
