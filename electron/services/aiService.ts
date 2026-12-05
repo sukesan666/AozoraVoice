@@ -4,6 +4,8 @@ import type {
   AutoCastResult,
   CastCharacter,
   LocalAiCheckResult,
+  SuggestedReadingEntry,
+  SuggestReadingsResult,
   TranslateDocumentRequest,
   TranslateDocumentResult,
 } from '../../src/shared/types';
@@ -873,4 +875,119 @@ export async function runTranslateDocument(
     targetLang,
     translatedCount: Object.keys(translations).length,
   };
+}
+
+// ============================================================
+// Phase 5: AI難読語・固有名詞の読みチェック＆辞書候補提案
+// ============================================================
+
+interface SuggestReadingsChunkResponse {
+  entries?: Array<{
+    surface?: string;
+    reading?: string;
+    romaji?: string;
+    reason?: string;
+  }>;
+}
+
+export async function runSuggestReadings(
+  doc: AozoraDocument,
+  secrets: ResolvedAiSecrets,
+  onProgress: (ev: AiTaskProgressEvent) => void,
+): Promise<SuggestReadingsResult> {
+  activeAiCancelled = false;
+
+  const KANJI_RE = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇]/;
+  const candidateLines = doc.lines.filter((l) => KANJI_RE.test(l.displayText));
+  if (candidateLines.length === 0) {
+    return { entries: [] };
+  }
+
+  // すでに原文ルビ（rubyHints）がある語は除外対象として把握
+  const existingHintSurfaces = new Set<string>();
+  for (const l of doc.lines) {
+    for (const h of l.rubyHints ?? []) {
+      existingHintSurfaces.add(h.surface);
+    }
+  }
+
+  const CHUNK_SIZE = secrets.llmProvider === 'local' ? 25 : 70;
+  const MAX_LINES = secrets.llmProvider === 'local' ? 250 : 700;
+  const targetLines = candidateLines.slice(0, MAX_LINES);
+  const foundMap = new Map<string, SuggestedReadingEntry>();
+
+  const systemPrompt = [
+    'あなたは日本語文学・青空文庫の校正者兼朗読ディレクターです。',
+    '与えられた小説本文を読み、形態素解析器（Sudachi/kuromoji等）が読み間違えやすい「難読漢字・古語・人名・地名・当て字・文脈依存の読み（例: 御二人→おふたり、大人→うし/おとな、一時→いっとき、何卒→なにとぞ）」だけを厳選して抽出してください。',
+    '必ず以下のJSON形式のみで返答してください:',
+    '{"entries":[{"surface":"御二人","reading":"おふたり","romaji":"ofutari","reason":"敬語の特殊読み"}]}',
+    'ルール:',
+    '- 一般的な簡単な単語（私、今日、学校、歩く等）は絶対に返さないこと',
+    '- reading は必ずひらがなのみにすること',
+    '- romaji はヘボン式（固有名詞は先頭大文字可）にすること',
+    '- 該当語がなければ {"entries":[]} を返すこと',
+    '- 1チャンクあたり最大12語まで重要度が高い順に厳選すること',
+  ].join('\n');
+
+  for (let start = 0; start < targetLines.length; start += CHUNK_SIZE) {
+    if (activeAiCancelled) {
+      return { entries: Array.from(foundMap.values()), cancelled: true };
+    }
+
+    const end = Math.min(start + CHUNK_SIZE, targetLines.length);
+    const chunk = targetLines.slice(start, end);
+
+    onProgress({
+      task: 'readings',
+      current: start,
+      total: targetLines.length,
+      message: `${start + 1}〜${end} 行目の難読語・固有名詞をチェックしています...`,
+    });
+
+    const userPrompt = JSON.stringify(
+      {
+        title: doc.title,
+        author: doc.author,
+        alreadyFound: Array.from(foundMap.keys()).slice(0, 60),
+        lines: chunk.map((l) => l.displayText),
+      },
+      null,
+      2,
+    );
+
+    const raw = await callLlmJson(secrets, systemPrompt, userPrompt, (attempt, max, delayMs, reason) => {
+      onProgress({
+        task: 'readings',
+        current: start,
+        total: targetLines.length,
+        message: `${reason}のため ${Math.round(delayMs / 1000)}秒後に再試行します (${attempt}/${max})...`,
+      });
+    });
+
+    const parsed = extractJsonFromText<SuggestReadingsChunkResponse>(raw);
+    for (const item of parsed.entries ?? []) {
+      const surface = item.surface?.trim() ?? '';
+      const reading = item.reading?.trim() ?? '';
+      const romaji = item.romaji?.trim() ?? '';
+      const reason = item.reason?.trim() ?? '';
+      if (!surface || !reading || surface === reading) continue;
+      if (existingHintSurfaces.has(surface) || foundMap.has(surface)) continue;
+      foundMap.set(surface, {
+        surface,
+        reading,
+        ...(romaji ? { romaji } : {}),
+        ...(reason ? { reason } : {}),
+      });
+    }
+  }
+
+  const entries = Array.from(foundMap.values());
+  onProgress({
+    task: 'readings',
+    current: targetLines.length,
+    total: targetLines.length,
+    message: `難読語チェック完了（${entries.length}語の候補を検出）`,
+  });
+
+  return { entries };
 }

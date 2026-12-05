@@ -27,6 +27,7 @@ import type {
   SaveAiSettingsRequest,
   SavedBookProject,
   ScriptLine,
+  SuggestedReadingEntry,
   TtsEngineStatus,
   TtsVoiceOption,
   TtsVoiceSettings,
@@ -49,6 +50,7 @@ const BOOKMARKS_STORAGE_KEY = 'aozora-voice:bookmarks';
 const VOICE_SETTINGS_KEY = 'aozora-voice:voice-settings';
 const ENGINE_URLS_KEY = 'aozora-voice:engine-urls';
 const DICTIONARY_STORAGE_KEY = 'aozora-voice:dictionary';
+const BOOK_DICTIONARIES_STORAGE_KEY = 'aozora-voice:book-dictionaries';
 const LAST_OPENED_BOOK_KEY = 'aozora-voice:last-opened-book';
 
 type LastOpenedBook =
@@ -117,30 +119,70 @@ function loadVoiceSettings(): TtsVoiceSettings {
   }
 }
 
+function sanitizeDictionaryArray(raw: unknown): DictionaryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is DictionaryEntry =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.surface === 'string' &&
+        typeof item.reading === 'string' &&
+        (item.romaji === undefined || typeof item.romaji === 'string'),
+    )
+    .map((item) => ({
+      id: item.id,
+      surface: item.surface,
+      reading: item.reading,
+      ...(item.romaji?.trim() ? { romaji: item.romaji.trim() } : {}),
+    }));
+}
+
 function loadDictionary(): DictionaryEntry[] {
   try {
     const raw = localStorage.getItem(DICTIONARY_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is DictionaryEntry =>
-          Boolean(item) &&
-          typeof item.id === 'string' &&
-          typeof item.surface === 'string' &&
-          typeof item.reading === 'string' &&
-          (item.romaji === undefined || typeof item.romaji === 'string'),
-      )
-      .map((item) => ({
-        id: item.id,
-        surface: item.surface,
-        reading: item.reading,
-        ...(item.romaji?.trim() ? { romaji: item.romaji.trim() } : {}),
-      }));
+    return sanitizeDictionaryArray(JSON.parse(raw));
   } catch {
     return [];
   }
+}
+
+function loadBookDictionaryForDoc(docId: string): DictionaryEntry[] {
+  try {
+    const raw = localStorage.getItem(BOOK_DICTIONARIES_STORAGE_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    return sanitizeDictionaryArray(map[docId]);
+  } catch {
+    return [];
+  }
+}
+
+function saveBookDictionaryForDoc(docId: string, entries: DictionaryEntry[]) {
+  try {
+    const raw = localStorage.getItem(BOOK_DICTIONARIES_STORAGE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, DictionaryEntry[]>) : {};
+    if (entries.length > 0) {
+      map[docId] = entries;
+    } else {
+      delete map[docId];
+    }
+    localStorage.setItem(BOOK_DICTIONARIES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // 無視
+  }
+}
+
+function mergeTwoLayerDictionaries(
+  bookDict: DictionaryEntry[],
+  globalDict: DictionaryEntry[],
+): DictionaryEntry[] {
+  if (bookDict.length === 0) return globalDict;
+  if (globalDict.length === 0) return bookDict;
+  // 作品専用辞書を優先（同じ surface が両方にあれば作品専用のみ残す）
+  const bookSurfaces = new Set(bookDict.map((e) => e.surface));
+  return [...bookDict, ...globalDict.filter((e) => !bookSurfaces.has(e.surface))];
 }
 
 function loadBookmarkForDoc(docId: string): number | null {
@@ -290,6 +332,11 @@ export default function App() {
   };
 
   const [dictionary, setDictionary] = useState<DictionaryEntry[]>(loadDictionary);
+  const [bookDictionary, setBookDictionary] = useState<DictionaryEntry[]>([]);
+  const effectiveDictionary = React.useMemo(
+    () => mergeTwoLayerDictionaries(bookDictionary, dictionary),
+    [bookDictionary, dictionary],
+  );
   const [morphemeRevision, setMorphemeRevision] = useState(0);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(loadDisplaySettings);
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -301,6 +348,7 @@ export default function App() {
   // Phase 3 & 4: AI設定・配役・翻訳
   const [aiSettings, setAiSettings] = useState<AiSettingsPublic>(DEFAULT_AI_SETTINGS);
   const [characters, setCharacters] = useState<CastCharacter[]>([]);
+  const [suggestedReadings, setSuggestedReadings] = useState<SuggestedReadingEntry[]>([]);
   const [aiRunning, setAiRunning] = useState(false);
   const [aiProgress, setAiProgress] = useState<AiTaskProgressEvent | null>(null);
 
@@ -345,7 +393,8 @@ export default function App() {
   // 最新の状態を非同期再生ループから参照するための Ref
   const documentRef = useRef<AozoraDocument | null>(null);
   const voiceSettingsRef = useRef<TtsVoiceSettings>(voiceSettings);
-  const dictionaryRef = useRef<DictionaryEntry[]>(dictionary);
+  const dictionaryRef = useRef<DictionaryEntry[]>(effectiveDictionary);
+  const bookDictionaryRef = useRef<DictionaryEntry[]>(bookDictionary);
   const engineUrlsRef = useRef<Record<TtsEngineId, string>>(engineUrls);
   const speechSourceRef = useRef<'original' | 'translation'>(speechSource);
   const translationLangRef = useRef<string>(displaySettings.translationLang);
@@ -354,7 +403,8 @@ export default function App() {
 
   documentRef.current = document;
   voiceSettingsRef.current = voiceSettings;
-  dictionaryRef.current = dictionary;
+  dictionaryRef.current = effectiveDictionary;
+  bookDictionaryRef.current = bookDictionary;
   engineUrlsRef.current = engineUrls;
   speechSourceRef.current = speechSource;
   translationLangRef.current = displaySettings.translationLang;
@@ -490,7 +540,7 @@ export default function App() {
         document: doc,
         characters: charactersRef.current,
         characterVoiceMap: settings.characterVoiceMap ?? {},
-        dictionary: dictionaryRef.current,
+        dictionary: bookDictionaryRef.current,
         engine: settings.engine,
         voiceId: settings.voiceId,
         dialogueVoiceId: settings.dialogueVoiceId,
@@ -566,6 +616,12 @@ export default function App() {
     }
   }, [dictionary]);
 
+  // 作品専用辞書を作品IDごとに localStorage へ自動保存
+  useEffect(() => {
+    if (!document?.id) return;
+    saveBookDictionaryForDoc(document.id, bookDictionary);
+  }, [document?.id, bookDictionary]);
+
   // 「翻訳を読む」モード切替・翻訳言語変更時に、Google TTS / Microsoft Edge TTS / Voiceger の話者を自動追従
   const prevAutoLangKeyRef = useRef<string>(`${speechSource}:${displaySettings.translationLang}`);
   useEffect(() => {
@@ -628,19 +684,13 @@ export default function App() {
               rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
             );
             setCharacters(project.characters ?? []);
-            if (project.dictionary && project.dictionary.length > 0) {
-              setDictionary((prev) => {
-                const existing = new Set(prev.map((d) => d.surface));
-                const merged = [...prev];
-                for (const entry of project.dictionary) {
-                  if (!existing.has(entry.surface)) {
-                    existing.add(entry.surface);
-                    merged.push(entry);
-                  }
-                }
-                return merged;
-              });
-            }
+            const localBookDict = loadBookDictionaryForDoc(project.document.id);
+            const savedProjectDict = sanitizeDictionaryArray(project.dictionary);
+            setBookDictionary(
+              savedProjectDict.length > 0
+                ? mergeTwoLayerDictionaries(localBookDict, savedProjectDict)
+                : localBookDict,
+            );
             setVoiceSettings((prev) => ({
               ...prev,
               characterVoiceMap:
@@ -656,6 +706,7 @@ export default function App() {
           try {
             const doc = await window.aozoraApi.loadFromUrl(lastBook.url);
             setDocument(doc);
+            setBookDictionary(loadBookDictionaryForDoc(doc.id));
             const urlBm = loadBookmarkForDoc(doc.id);
             setBookmarkIndex(urlBm !== null && urlBm < doc.lines.length ? urlBm : null);
             restored = true;
@@ -667,6 +718,7 @@ export default function App() {
         if (!restored) {
           const demo = await window.aozoraApi.loadBuiltInDemo();
           setDocument(demo);
+          setBookDictionary(loadBookDictionaryForDoc(demo.id));
           const demoBm = loadBookmarkForDoc(demo.id);
           setBookmarkIndex(demoBm !== null && demoBm < demo.lines.length ? demoBm : null);
         }
@@ -1191,6 +1243,45 @@ export default function App() {
     }
   };
 
+  const handleRunSuggestReadings = async () => {
+    if (!document) return;
+    const sourceDocId = document.id;
+    setAiRunning(true);
+    setErrorMessage(null);
+    setInfoMessage(null);
+    setAiProgress({
+      task: 'readings',
+      current: 0,
+      total: document.lines.length,
+      message:
+        locale === 'ja'
+          ? 'AIによる難読語・固有名詞の読みチェックを開始しています...'
+          : 'Checking difficult kanji readings with AI...',
+    });
+
+    try {
+      const res = await window.aozoraApi.runSuggestReadings(document);
+      if (documentRef.current?.id !== sourceDocId) return;
+      const existingSurfaces = new Set(dictionaryRef.current.map((d) => d.surface));
+      const fresh = res.entries.filter((e) => !existingSurfaces.has(e.surface));
+      setSuggestedReadings(fresh);
+      setInfoMessage(
+        res.cancelled
+          ? locale === 'ja'
+            ? `難読語チェックを中断しました（${fresh.length}語を検出）`
+            : `Reading check cancelled (${fresh.length} candidates found)`
+          : locale === 'ja'
+            ? `難読語チェック完了：${fresh.length}語の辞書候補を検出しました`
+            : `Reading check done: found ${fresh.length} dictionary candidates`,
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
+    } finally {
+      setAiRunning(false);
+      setAiProgress(null);
+    }
+  };
+
   const handleCancelAiTask = async () => {
     await window.aozoraApi.cancelAiTask();
   };
@@ -1239,9 +1330,11 @@ export default function App() {
   const resetForNewDocument = (doc: AozoraDocument, markUnsaved = false) => {
     clearAudioCache();
     setDocument(doc);
+    setBookDictionary(loadBookDictionaryForDoc(doc.id));
     const savedBm = loadBookmarkForDoc(doc.id);
     setBookmarkIndex(savedBm !== null && savedBm < doc.lines.length ? savedBm : null);
     setCharacters([]);
+    setSuggestedReadings([]);
     setVoiceSettings((prev) => ({ ...prev, characterVoiceMap: {} }));
     setHasUnsavedChanges(markUnsaved);
   };
@@ -1322,19 +1415,14 @@ export default function App() {
           rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
         );
         setCharacters(project.characters ?? []);
-        if (project.dictionary && project.dictionary.length > 0) {
-          setDictionary((prev) => {
-            const existing = new Set(prev.map((d) => d.surface));
-            const merged = [...prev];
-            for (const entry of project.dictionary) {
-              if (!existing.has(entry.surface)) {
-                existing.add(entry.surface);
-                merged.push(entry);
-              }
-            }
-            return merged;
-          });
-        }
+        setSuggestedReadings([]);
+        const localBookDict = loadBookDictionaryForDoc(project.document.id);
+        const savedProjectDict = sanitizeDictionaryArray(project.dictionary);
+        setBookDictionary(
+          savedProjectDict.length > 0
+            ? mergeTwoLayerDictionaries(localBookDict, savedProjectDict)
+            : localBookDict,
+        );
         setVoiceSettings((prev) => ({
           ...prev,
           characterVoiceMap:
@@ -1418,30 +1506,47 @@ export default function App() {
     setHasUnsavedChanges(true);
   };
 
-  const handleAddDictionary = (surface: string, reading: string, romaji?: string) => {
+  const handleAddDictionary = (
+    surface: string,
+    reading: string,
+    romaji?: string,
+    scope: 'book' | 'global' = 'book',
+  ) => {
     const trimmedRomaji = romaji?.trim();
-    setDictionary((prev) => [
-      ...prev,
-      {
+    const targetSetter = scope === 'book' && documentRef.current ? setBookDictionary : setDictionary;
+    targetSetter((prev) => {
+      const next = prev.filter((item) => item.surface !== surface);
+      next.push({
         id: `dict-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         surface,
         reading,
         ...(trimmedRomaji ? { romaji: trimmedRomaji } : {}),
-      },
-    ]);
-    setHasUnsavedChanges(true);
+      });
+      return next;
+    });
+    if (scope === 'book') {
+      setHasUnsavedChanges(true);
+    }
   };
 
-  const handleRemoveDictionary = (id: string) => {
-    setDictionary((prev) => prev.filter((item) => item.id !== id));
-    setHasUnsavedChanges(true);
+  const handleRemoveDictionary = (id: string, scope: 'book' | 'global' = 'book') => {
+    const targetSetter = scope === 'book' ? setBookDictionary : setDictionary;
+    targetSetter((prev) => prev.filter((item) => item.id !== id));
+    if (scope === 'book') {
+      setHasUnsavedChanges(true);
+    }
   };
 
-  const handleImportDictionary = (items: ImportedDictionaryItem[]) => {
+  const handleImportDictionary = (
+    items: ImportedDictionaryItem[],
+    scope: 'book' | 'global' = 'book',
+  ) => {
     if (items.length === 0) return;
     let added = 0;
     let updated = 0;
-    setDictionary((prev) => {
+    const useBook = scope === 'book' && Boolean(documentRef.current);
+    const targetSetter = useBook ? setBookDictionary : setDictionary;
+    targetSetter((prev) => {
       const next = [...prev];
       const bySurface = new Map<string, number>();
       next.forEach((e, idx) => bySurface.set(e.surface, idx));
@@ -1468,11 +1573,20 @@ export default function App() {
       }
       return next;
     });
-    setHasUnsavedChanges(true);
+    if (useBook) {
+      setHasUnsavedChanges(true);
+    }
+    const scopeLabel = useBook
+      ? locale === 'ja'
+        ? 'この作品専用辞書'
+        : 'book dictionary'
+      : locale === 'ja'
+        ? '全作品共通辞書'
+        : 'global dictionary';
     setInfoMessage(
       locale === 'ja'
-        ? `辞書を取り込みました（新規 ${added}件 / 更新 ${updated}件）`
-        : `Imported dictionary (${added} added, ${updated} updated)`,
+        ? `${scopeLabel}へ取り込みました（新規 ${added}件 / 更新 ${updated}件）`
+        : `Imported into ${scopeLabel} (${added} added, ${updated} updated)`,
     );
   };
 
@@ -1560,6 +1674,7 @@ export default function App() {
             onVoiceSettingsChange={setVoiceSettings}
             onSelectEngine={handleSelectEngine}
             dictionary={dictionary}
+            bookDictionary={bookDictionary}
             onAddDictionary={handleAddDictionary}
             onRemoveDictionary={handleRemoveDictionary}
             onImportDictionary={handleImportDictionary}
@@ -1582,6 +1697,12 @@ export default function App() {
               handleDisplaySettingsChange({ ...displaySettings, translationLang: lang })
             }
             onRunTranslate={handleRunTranslate}
+            suggestedReadings={suggestedReadings}
+            onRunSuggestReadings={handleRunSuggestReadings}
+            onDismissSuggestedReading={(surface) =>
+              setSuggestedReadings((prev) => prev.filter((item) => item.surface !== surface))
+            }
+            onClearSuggestedReadings={() => setSuggestedReadings([])}
             aiRunning={aiRunning}
             aiProgress={aiProgress}
             onCancelAiTask={handleCancelAiTask}
@@ -1600,7 +1721,7 @@ export default function App() {
 
         <ScriptEditor
           document={document}
-          dictionary={dictionary}
+          dictionary={effectiveDictionary}
           displaySettings={displaySettings}
           onDisplaySettingsChange={handleDisplaySettingsChange}
           characters={characters}
@@ -1627,6 +1748,7 @@ export default function App() {
           morphemeRevision={morphemeRevision}
           onSaveToLibrary={() => void saveCurrentToLibrary()}
           onOpenHelp={() => setHelpModalOpen(true)}
+          onOpenExternalUrl={(url) => void window.aozoraApi.openExternalUrl(url)}
         />
       </div>
 
@@ -1673,7 +1795,7 @@ export default function App() {
           voiceSettings={voiceSettings}
           engineBaseUrl={engineUrls[voiceSettings.engine]}
           voices={voices}
-          dictionary={dictionary}
+          dictionary={effectiveDictionary}
           translationLang={displaySettings.translationLang}
           displaySettings={displaySettings}
         />

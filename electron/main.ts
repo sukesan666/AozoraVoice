@@ -33,6 +33,7 @@ import {
   cancelActiveAiTask,
   checkLocalAiServer,
   runAutoCast,
+  runSuggestReadings,
   runTranslateDocument,
 } from './services/aiService';
 import {
@@ -492,6 +493,13 @@ function registerIpcHandlers() {
   ipcMain.handle('ai:translate', async (event, req: TranslateDocumentRequest) => {
     const secrets = await getResolvedAiSecrets(getUserData());
     return runTranslateDocument(req, secrets, (progress) => {
+      event.sender.send('ai:progress', progress);
+    });
+  });
+
+  ipcMain.handle('ai:suggestReadings', async (event, doc: AozoraDocument) => {
+    const secrets = await getResolvedAiSecrets(getUserData());
+    return runSuggestReadings(doc, secrets, (progress) => {
       event.sender.send('ai:progress', progress);
     });
   });

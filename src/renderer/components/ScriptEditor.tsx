@@ -26,7 +26,10 @@ import {
   X,
 } from 'lucide-react';
 import { applyPreparedDictionary, prepareDictionary } from '@shared/aozoraParser';
-import { applyDictionaryToMorphemes } from '@shared/morphemeDictionary';
+import {
+  applyDictionaryToMorphemes,
+  applyRubyHintsAndDictionary,
+} from '@shared/morphemeDictionary';
 import {
   FONT_PRESETS,
   resolveBodyCssFontFamily,
@@ -76,6 +79,7 @@ interface ScriptEditorProps {
   morphemeRevision?: number;
   onSaveToLibrary: () => void;
   onOpenHelp: () => void;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 const LEGACY_FONT_SCALE: Record<FontSizeId, number> = {
@@ -138,6 +142,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   morphemeRevision = 0,
   onSaveToLibrary,
   onOpenHelp,
+  onOpenExternalUrl,
 }) => {
   const { locale, setLocale, t } = useI18n();
   const [editingReadingId, setEditingReadingId] = useState<string | null>(null);
@@ -1005,6 +1010,29 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             active={displaySettings.showReadingText}
             onClick={() => toggleLayer('showReadingText')}
           />
+          {onOpenExternalUrl && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const selected = window.getSelection()?.toString().trim();
+                const query = selected || document.title;
+                if (!query) return;
+                onOpenExternalUrl(
+                  `https://www.google.com/search?q=${encodeURIComponent(`${query} 読み方`)}`,
+                );
+              }}
+              className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 transition hover:border-sky-500/50 hover:bg-slate-800"
+              title={
+                locale === 'ja'
+                  ? '本文で選択した語句の読み方をGoogleで検索（未選択時は作品名）'
+                  : 'Search selected text reading on Google'
+              }
+            >
+              <Search className="h-3 w-3" />
+              {locale === 'ja' ? '選択語句の読み検索' : 'Google Reading'}
+            </button>
+          )}
           <TogglePill
             label={t('editor.layerTranslation')}
             active={displaySettings.showTranslation}
@@ -1206,8 +1234,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 const isPlaying = playingIndex === line.index;
                 const isFindActive = activeFindLineIndex === line.index;
                 const isFindMatched = findOpen && matchedLineSet.has(line.index);
-                const tokens = applyDictionaryToMorphemes(
+                const tokens = applyRubyHintsAndDictionary(
                   morphemeMap[line.displayText],
+                  line.rubyHints,
                   dictionary,
                 );
                 const useFurigana =
@@ -1384,7 +1413,7 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
     const { locale, t } = useI18n();
     const baseReading = line.customReadingText ?? line.readingText;
     const effectiveReading = applyPreparedDictionary(baseReading, preparedDictionary);
-    const effectiveTokens = applyDictionaryToMorphemes(tokens, dictionary);
+    const effectiveTokens = applyRubyHintsAndDictionary(tokens, line.rubyHints, dictionary);
     const hasReadingDiff = effectiveReading !== line.displayText;
     const translationText = line.translations?.[displaySettings.translationLang] ?? '';
 

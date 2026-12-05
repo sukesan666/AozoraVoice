@@ -1,18 +1,53 @@
 import * as cheerio from 'cheerio';
-import type { AozoraDocument, ChapterInfo, DictionaryEntry, ScriptLine } from './types';
+import type { AozoraDocument, ChapterInfo, DictionaryEntry, RubyHint, ScriptLine } from './types';
 
 interface ParsedPair {
   displayText: string;
   readingText: string;
+  rubyHints: RubyHint[];
+}
+
+function dedupeRubyHints(hints: RubyHint[]): RubyHint[] {
+  const seen = new Set<string>();
+  const out: RubyHint[] = [];
+  for (const h of hints) {
+    const surface = h.surface.trim();
+    const reading = h.reading.trim();
+    if (!surface || !reading || surface === reading) continue;
+    const key = `${surface}\0${reading}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ surface, reading });
+  }
+  return out;
+}
+
+function filterRubyHintsForText(text: string, hints: RubyHint[]): RubyHint[] {
+  if (!hints.length || !text) return [];
+  return hints.filter((h) => text.includes(h.surface));
 }
 
 /**
  * 青空文庫のルビ・注記付きプレーンテキスト1行から
- * 「表示用テキスト（漢字）」と「読み上げ用テキスト（ルビ展開済み）」を生成する
+ * 「表示用テキスト（漢字）」と「読み上げ用テキスト（ルビ展開済み）」および「原文ルビヒント」を生成する
  */
 export function parseAozoraInlineText(raw: string): ParsedPair {
   // 注記 ［＃...］ を除去
   const withoutNotes = raw.replace(/［＃[^］]*］/g, '');
+
+  // 原文ルビの抽出（1: ｜親文字《ルビ》、2: 漢字連続《ルビ》）
+  const collectedHints: RubyHint[] = [];
+  let reading = withoutNotes.replace(/｜([^｜《》\r\n]+)《([^》]+)》/g, (_m, base: string, rt: string) => {
+    collectedHints.push({ surface: base, reading: rt });
+    return rt;
+  });
+  reading = reading.replace(
+    /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇〆]+)《([^》]+)》/g,
+    (_m, base: string, rt: string) => {
+      collectedHints.push({ surface: base, reading: rt });
+      return rt;
+    },
+  );
 
   // 表示用：｜と《ルビ》を除去して元の表記を残す
   const displayText = withoutNotes
@@ -21,11 +56,6 @@ export function parseAozoraInlineText(raw: string): ParsedPair {
     .replace(/\u3000+/g, ' ')
     .trim();
 
-  // 読み上げ用：
-  // 1) ｜親文字《ルビ》 -> ルビ
-  // 2) 漢字連続《ルビ》 -> ルビ
-  let reading = withoutNotes.replace(/｜([^｜《》\r\n]+)《([^》]+)》/g, '$2');
-  reading = reading.replace(/([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇〆]+)《([^》]+)》/g, '$2');
   // 万一残った ｜ や 《...》 を除去
   reading = reading
     .replace(/｜/g, '')
@@ -33,7 +63,7 @@ export function parseAozoraInlineText(raw: string): ParsedPair {
     .replace(/\u3000+/g, ' ')
     .trim();
 
-  return { displayText, readingText: reading };
+  return { displayText, readingText: reading, rubyHints: dedupeRubyHints(collectedHints) };
 }
 
 /**
@@ -220,7 +250,7 @@ export function parseAozoraPlainText(
 
     // 見出し注記がある場合はチャプターとして扱う
     const isHeading = /［＃[^］]*(見出し|中見出し|大見出し|小見出し)[^］]*］/.test(trimmedRaw);
-    const { displayText, readingText } = parseAozoraInlineText(trimmedRaw);
+    const { displayText, readingText, rubyHints } = parseAozoraInlineText(trimmedRaw);
     if (!displayText) continue;
 
     if (isHeading) {
@@ -238,6 +268,7 @@ export function parseAozoraPlainText(
         character: 'ナレーター',
         displayText,
         readingText,
+        ...(rubyHints.length > 0 ? { rubyHints } : {}),
         isParagraphEnd: true,
       });
       continue;
@@ -245,6 +276,7 @@ export function parseAozoraPlainText(
 
     const segments = splitParagraphToSegments(displayText, readingText);
     segments.forEach((seg, segIdx) => {
+      const segHints = filterRubyHintsForText(seg.displayText, rubyHints);
       lines.push({
         id: `line-${lines.length}`,
         index: lines.length,
@@ -253,6 +285,7 @@ export function parseAozoraPlainText(
         character: seg.type === 'dialogue' ? 'セリフ' : 'ナレーター',
         displayText: seg.displayText,
         readingText: seg.readingText,
+        ...(segHints.length > 0 ? { rubyHints: segHints } : {}),
         isParagraphEnd: segIdx === segments.length - 1,
       });
     });
@@ -304,11 +337,17 @@ export function parseAozoraXhtml(
   mainText.find('.notes, .jisage_notes').remove();
 
   // <br> を改行マーカーに変換し、見出し要素にもマーカーを付与
-  const paragraphs: Array<{ isHeading: boolean; display: string; reading: string }> = [];
+  const paragraphs: Array<{
+    isHeading: boolean;
+    display: string;
+    reading: string;
+    rubyHints: RubyHint[];
+  }> = [];
 
   // ruby要素を展開するためのヘルパー
   const extractPairFromHtmlFragment = (fragmentHtml: string): ParsedPair => {
     const $frag = cheerio.load(`<div id="root">${fragmentHtml}</div>`);
+    const collectedHints: RubyHint[] = [];
     const $rootDisplay = $frag('#root').clone();
     $rootDisplay.find('rt, rp').remove();
     const displayText = $rootDisplay
@@ -321,6 +360,12 @@ export function parseAozoraXhtml(
     $rootReading.find('ruby').each((_, el) => {
       const $ruby = $frag(el);
       const rtText = $ruby.find('rt').text().trim();
+      const $baseClone = $ruby.clone();
+      $baseClone.find('rt, rp').remove();
+      const baseText = $baseClone.text().trim();
+      if (baseText && rtText) {
+        collectedHints.push({ surface: baseText, reading: rtText });
+      }
       if (rtText) {
         $ruby.replaceWith(rtText);
       } else {
@@ -334,7 +379,7 @@ export function parseAozoraXhtml(
       .replace(/\u3000+/g, ' ')
       .trim();
 
-    return { displayText, readingText };
+    return { displayText, readingText, rubyHints: dedupeRubyHints(collectedHints) };
   };
 
   // main_text のHTMLを <br> や見出しタグ単位で分割して処理
@@ -357,14 +402,24 @@ export function parseAozoraXhtml(
     if (headingMatch) {
       const pair = extractPairFromHtmlFragment(headingMatch[1]);
       if (pair.displayText) {
-        paragraphs.push({ isHeading: true, display: pair.displayText, reading: pair.readingText });
+        paragraphs.push({
+          isHeading: true,
+          display: pair.displayText,
+          reading: pair.readingText,
+          rubyHints: pair.rubyHints,
+        });
       }
       continue;
     }
 
     const pair = extractPairFromHtmlFragment(trimmed);
     if (pair.displayText) {
-      paragraphs.push({ isHeading: false, display: pair.displayText, reading: pair.readingText });
+      paragraphs.push({
+        isHeading: false,
+        display: pair.displayText,
+        reading: pair.readingText,
+        rubyHints: pair.rubyHints,
+      });
     }
   }
 
@@ -388,6 +443,7 @@ export function parseAozoraXhtml(
         character: 'ナレーター',
         displayText: p.display,
         readingText: p.reading,
+        ...(p.rubyHints.length > 0 ? { rubyHints: p.rubyHints } : {}),
         isParagraphEnd: true,
       });
       continue;
@@ -395,6 +451,7 @@ export function parseAozoraXhtml(
 
     const segments = splitParagraphToSegments(p.display, p.reading);
     segments.forEach((seg, segIdx) => {
+      const segHints = filterRubyHintsForText(seg.displayText, p.rubyHints);
       lines.push({
         id: `line-${lines.length}`,
         index: lines.length,
@@ -403,6 +460,7 @@ export function parseAozoraXhtml(
         character: seg.type === 'dialogue' ? 'セリフ' : 'ナレーター',
         displayText: seg.displayText,
         readingText: seg.readingText,
+        ...(segHints.length > 0 ? { rubyHints: segHints } : {}),
         isParagraphEnd: segIdx === segments.length - 1,
       });
     });

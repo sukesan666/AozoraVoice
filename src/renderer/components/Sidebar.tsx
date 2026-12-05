@@ -10,12 +10,14 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Search,
   Sliders,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { AOZORA_SAMPLES } from '@shared/samples';
 import {
@@ -44,6 +46,7 @@ import type {
   MorphemeEnginePreference,
   MorphemeEnginesStatus,
   SaveAiSettingsRequest,
+  SuggestedReadingEntry,
   TtsEngineStatus,
   TtsVoiceOption,
   TtsVoiceSettings,
@@ -63,9 +66,15 @@ interface SidebarProps {
   onVoiceSettingsChange: (next: TtsVoiceSettings) => void;
   onSelectEngine: (engine: TtsEngineId) => void;
   dictionary: DictionaryEntry[];
-  onAddDictionary: (surface: string, reading: string, romaji?: string) => void;
-  onRemoveDictionary: (id: string) => void;
-  onImportDictionary: (items: ImportedDictionaryItem[]) => void;
+  bookDictionary: DictionaryEntry[];
+  onAddDictionary: (
+    surface: string,
+    reading: string,
+    romaji?: string,
+    scope?: 'book' | 'global',
+  ) => void;
+  onRemoveDictionary: (id: string, scope?: 'book' | 'global') => void;
+  onImportDictionary: (items: ImportedDictionaryItem[], scope?: 'book' | 'global') => void;
   onLoadUrl: (url: string) => void;
   onLoadLocalFile: () => void;
   onLoadDemo: () => void;
@@ -83,6 +92,10 @@ interface SidebarProps {
   translationLang: string;
   onTranslationLangChange: (lang: string) => void;
   onRunTranslate: (onlyMissing: boolean) => Promise<void>;
+  suggestedReadings: SuggestedReadingEntry[];
+  onRunSuggestReadings: () => Promise<void>;
+  onDismissSuggestedReading: (surface: string) => void;
+  onClearSuggestedReadings: () => void;
   aiRunning: boolean;
   aiProgress: AiTaskProgressEvent | null;
   onCancelAiTask: () => Promise<void>;
@@ -109,6 +122,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onVoiceSettingsChange,
   onSelectEngine,
   dictionary,
+  bookDictionary,
   onAddDictionary,
   onRemoveDictionary,
   onImportDictionary,
@@ -129,6 +143,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   translationLang,
   onTranslationLangChange,
   onRunTranslate,
+  suggestedReadings,
+  onRunSuggestReadings,
+  onDismissSuggestedReading,
+  onClearSuggestedReadings,
   aiRunning,
   aiProgress,
   onCancelAiTask,
@@ -149,10 +167,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [dictSurface, setDictSurface] = useState('');
   const [dictReading, setDictReading] = useState('');
   const [dictRomaji, setDictRomaji] = useState('');
+  const [dictScope, setDictScope] = useState<'book' | 'global'>('book');
   const [dictIoError, setDictIoError] = useState<string | null>(null);
   const dictFileInputRef = useRef<HTMLInputElement | null>(null);
   const [aivisHubInput, setAivisHubInput] = useState('');
   const [activeTab, setActiveTab] = useState<'source' | 'voice' | 'ai' | 'dict'>('source');
+
+  const effectiveDictScope: 'book' | 'global' =
+    dictScope === 'book' && hasDocument ? 'book' : 'global';
+  const activeDictionary = effectiveDictScope === 'book' ? bookDictionary : dictionary;
 
   const currentPreset = getEnginePreset(voiceSettings.engine);
   const currentEngineUrl = engineUrls[voiceSettings.engine] ?? currentPreset.defaultUrl;
@@ -163,10 +186,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onLoadUrl(urlInput.trim());
   };
 
+  const openGoogleReadingSearch = (word: string) => {
+    const q = word.trim();
+    if (!q) return;
+    onOpenExternalUrl(`https://www.google.com/search?q=${encodeURIComponent(`${q} 読み方`)}`);
+  };
+
   const handleDictSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!dictSurface.trim() || (!dictReading.trim() && !dictRomaji.trim())) return;
-    onAddDictionary(dictSurface.trim(), dictReading.trim(), dictRomaji.trim() || undefined);
+    onAddDictionary(
+      dictSurface.trim(),
+      dictReading.trim(),
+      dictRomaji.trim() || undefined,
+      effectiveDictScope,
+    );
     setDictSurface('');
     setDictReading('');
     setDictRomaji('');
@@ -198,7 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         );
         return;
       }
-      onImportDictionary(items);
+      onImportDictionary(items, effectiveDictScope);
     } catch (err) {
       setDictIoError(err instanceof Error ? err.message : 'Import failed');
     }
@@ -217,17 +251,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         );
         return;
       }
-      onImportDictionary(items);
+      onImportDictionary(items, effectiveDictScope);
     } catch (err) {
       setDictIoError(err instanceof Error ? err.message : 'Clipboard read failed');
     }
   };
 
   const handleShareDictionaryToGitHub = async () => {
-    if (dictionary.length === 0) return;
+    if (activeDictionary.length === 0) return;
     setDictIoError(null);
-    const { url, csvText, truncated } = buildDictionaryShareUrl(dictionary, {
-      bookTitle: currentDocumentTitle,
+    const { url, csvText, truncated } = buildDictionaryShareUrl(activeDictionary, {
+      bookTitle: effectiveDictScope === 'book' ? currentDocumentTitle : undefined,
       locale,
     });
     if (truncated) {
@@ -795,14 +829,79 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             <p className="text-[11px] leading-relaxed text-slate-400">{t('dict.desc')}</p>
 
+            {/* 辞書スコープ切替（作品専用 ＞ 全作品共通） */}
+            <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/60 p-2">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-900 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={!hasDocument}
+                  onClick={() => setDictScope('book')}
+                  className={`rounded-md px-2 py-1.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    effectiveDictScope === 'book'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title={
+                    hasDocument
+                      ? currentDocumentTitle || (locale === 'ja' ? 'この作品専用の辞書' : 'This book only')
+                      : locale === 'ja'
+                        ? '作品を開くと利用できます'
+                        : 'Open a book to use per-book dictionary'
+                  }
+                >
+                  {locale === 'ja'
+                    ? `この作品専用 (${bookDictionary.length})`
+                    : `This Book (${bookDictionary.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDictScope('global')}
+                  className={`rounded-md px-2 py-1.5 font-medium transition ${
+                    effectiveDictScope === 'global'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {locale === 'ja'
+                    ? `全作品共通 (${dictionary.length})`
+                    : `All Books (${dictionary.length})`}
+                </button>
+              </div>
+              <p className="px-1 text-[10px] leading-relaxed text-slate-400">
+                {effectiveDictScope === 'book'
+                  ? locale === 'ja'
+                    ? `対象: 「${currentDocumentTitle || '現在の作品'}」専用（人名・作品特有の当て字向け）。全作品共通辞書より優先されます。`
+                    : `Scope: "${currentDocumentTitle || 'Current book'}" only (overrides All Books).`
+                  : locale === 'ja'
+                    ? '対象: すべての作品で共通適用（一般的な難読漢字・古語向け）。作品専用辞書がある場合はそちらが優先されます。'
+                    : 'Scope: Shared across all books (overridden by per-book entries).'}
+              </p>
+            </div>
+
             <form onSubmit={handleDictSubmit} className="space-y-2">
-              <input
-                type="text"
-                value={dictSurface}
-                onChange={(e) => setDictSurface(e.target.value)}
-                placeholder={t('dict.surfacePlaceholder')}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={dictSurface}
+                  onChange={(e) => setDictSurface(e.target.value)}
+                  placeholder={t('dict.surfacePlaceholder')}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={!dictSurface.trim()}
+                  onClick={() => openGoogleReadingSearch(dictSurface)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-indigo-500/60 hover:bg-slate-800 disabled:opacity-40"
+                  title={
+                    locale === 'ja'
+                      ? '入力した語句の読み方をGoogleで検索'
+                      : 'Search reading on Google'
+                  }
+                >
+                  <Search className="h-3.5 w-3.5 text-sky-400" />
+                  <span>{locale === 'ja' ? '検索' : 'Google'}</span>
+                </button>
+              </div>
               <input
                 type="text"
                 value={dictReading}
@@ -824,12 +923,171 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="submit"
                 disabled={!dictSurface.trim() || (!dictReading.trim() && !dictRomaji.trim())}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white transition disabled:opacity-50 ${
+                  effectiveDictScope === 'book'
+                    ? 'bg-emerald-600 hover:bg-emerald-500'
+                    : 'bg-indigo-600 hover:bg-indigo-500'
+                }`}
               >
                 <Plus className="h-3.5 w-3.5" />
-                {t('dict.add')}
+                {locale === 'ja'
+                  ? effectiveDictScope === 'book'
+                    ? '作品専用辞書に追加'
+                    : '全作品共通辞書に追加'
+                  : effectiveDictScope === 'book'
+                    ? 'Add to Book Dictionary'
+                    : 'Add to Common Dictionary'}
               </button>
             </form>
+
+            {/* AI 難読語チェック＆辞書候補提案 */}
+            <div className="space-y-2 rounded-xl border border-amber-500/25 bg-amber-950/15 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  {locale === 'ja' ? 'AI 難読語・固有名詞チェック' : 'AI Difficult Kanji Check'}
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                {locale === 'ja'
+                  ? '作品内の読み間違いやすい難読漢字・古語・人名をAIが文脈から抽出し、辞書候補を提案します。'
+                  : 'Use AI to detect difficult kanji, archaic words, and names from context as dictionary candidates.'}
+              </p>
+
+              {aiRunning && aiProgress?.task === 'readings' ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-amber-200">
+                    <span className="truncate">{aiProgress.message}</span>
+                    <span className="shrink-0 font-mono">
+                      {aiProgress.total > 0
+                        ? Math.round((aiProgress.current / aiProgress.total) * 100)
+                        : 0}
+                      %
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full bg-amber-500 transition-all"
+                      style={{
+                        width: `${
+                          aiProgress.total > 0
+                            ? Math.round((aiProgress.current / aiProgress.total) * 100)
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onCancelAiTask()}
+                    className="text-[10px] text-rose-300 underline hover:text-rose-200"
+                  >
+                    {t('ai.cancelTask')}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!hasDocument || aiRunning}
+                  onClick={() => void onRunSuggestReadings()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600/90 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500 disabled:opacity-45"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {locale === 'ja' ? 'AIで難読語の読みを抽出' : 'Find Difficult Readings with AI'}
+                </button>
+              )}
+
+              {suggestedReadings.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="font-semibold text-amber-200">
+                      {locale === 'ja'
+                        ? `提案候補 (${suggestedReadings.length}語)`
+                        : `Suggestions (${suggestedReadings.length})`}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onImportDictionary(
+                            suggestedReadings.map((s) => ({
+                              surface: s.surface,
+                              reading: s.reading,
+                              ...(s.romaji ? { romaji: s.romaji } : {}),
+                            })),
+                            effectiveDictScope,
+                          );
+                          onClearSuggestedReadings();
+                        }}
+                        className="font-semibold text-emerald-300 hover:text-emerald-200"
+                      >
+                        {locale === 'ja' ? 'すべて追加' : 'Add All'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onClearSuggestedReadings}
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        {locale === 'ja' ? 'クリア' : 'Clear'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-48 space-y-1 overflow-y-auto pr-1">
+                    {suggestedReadings.map((s) => (
+                      <div
+                        key={s.surface}
+                        className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="font-semibold text-slate-100">{s.surface}</span>
+                            <span className="text-slate-500">→</span>
+                            <span className="text-amber-300">{s.reading}</span>
+                            {s.romaji && (
+                              <span className="rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[10px] text-sky-300">
+                                {s.romaji}
+                              </span>
+                            )}
+                          </div>
+                          {s.reason && (
+                            <p className="truncate text-[10px] text-slate-500">{s.reason}</p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openGoogleReadingSearch(s.surface)}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
+                            title={locale === 'ja' ? 'Googleで読み方を確認' : 'Verify on Google'}
+                          >
+                            <Search className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAddDictionary(s.surface, s.reading, s.romaji, effectiveDictScope);
+                              onDismissSuggestedReading(s.surface);
+                            }}
+                            className="rounded bg-emerald-600/80 p-1 text-white hover:bg-emerald-500"
+                            title={locale === 'ja' ? '辞書へ追加' : 'Add to dictionary'}
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDismissSuggestedReading(s.surface)}
+                            className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-300"
+                            title={locale === 'ja' ? '除外' : 'Dismiss'}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* 辞書のインポート / エクスポート / コミュニティ共有 */}
             <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
@@ -865,11 +1123,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={dictionary.length === 0}
+                  disabled={activeDictionary.length === 0}
                   onClick={() =>
                     triggerDownloadText(
-                      exportDictionaryToCsv(dictionary),
-                      'aozora-dictionary.csv',
+                      exportDictionaryToCsv(activeDictionary),
+                      effectiveDictScope === 'book'
+                        ? 'aozora-book-dictionary.csv'
+                        : 'aozora-common-dictionary.csv',
                       'text/csv;charset=utf-8',
                     )
                   }
@@ -880,11 +1140,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={dictionary.length === 0}
+                  disabled={activeDictionary.length === 0}
                   onClick={() =>
                     triggerDownloadText(
-                      exportDictionaryToJson(dictionary),
-                      'aozora-dictionary.json',
+                      exportDictionaryToJson(activeDictionary),
+                      effectiveDictScope === 'book'
+                        ? 'aozora-book-dictionary.json'
+                        : 'aozora-common-dictionary.json',
                       'application/json;charset=utf-8',
                     )
                   }
@@ -897,7 +1159,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  disabled={dictionary.length === 0}
+                  disabled={activeDictionary.length === 0}
                   onClick={() => void handleShareDictionaryToGitHub()}
                   className="inline-flex items-center justify-center gap-1 rounded-md bg-indigo-600/90 px-2 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-40"
                   title={
@@ -922,12 +1184,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              {dictionary.length === 0 ? (
+              {activeDictionary.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
                   {t('dict.empty')}
                 </div>
               ) : (
-                dictionary.map((entry) => (
+                activeDictionary.map((entry) => (
                   <div
                     key={entry.id}
                     className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
@@ -946,14 +1208,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </span>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveDictionary(entry.id)}
-                      className="text-slate-500 hover:text-rose-400"
-                      title={t('ai.delete')}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openGoogleReadingSearch(entry.surface)}
+                        className="text-slate-500 hover:text-sky-300"
+                        title={locale === 'ja' ? 'Googleで読み方を検索' : 'Search reading on Google'}
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveDictionary(entry.id, effectiveDictScope)}
+                        className="text-slate-500 hover:text-rose-400"
+                        title={t('ai.delete')}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))
               )}

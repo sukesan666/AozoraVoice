@@ -4,6 +4,11 @@ export type { TtsEngineId };
 
 export type ScriptLineType = 'chapter' | 'narration' | 'dialogue';
 
+export interface RubyHint {
+  surface: string;
+  reading: string;
+}
+
 export interface ScriptLine {
   id: string;
   index: number;
@@ -15,6 +20,8 @@ export interface ScriptLine {
   displayText: string;
   /** ルビ展開済みの音声合成用テキスト */
   readingText: string;
+  /** 青空文庫の原文ルビ（形態素ルビ表示へ自動優先反映） */
+  rubyHints?: RubyHint[];
   /** ユーザーが手動修正した読み上げテキスト */
   customReadingText?: string;
   /** 言語コードごとの翻訳文（例: { en: "...", zh: "..." }） */
@@ -194,8 +201,20 @@ export interface TranslateDocumentResult {
   partialError?: string;
 }
 
+export interface SuggestedReadingEntry {
+  surface: string;
+  reading: string;
+  romaji?: string;
+  reason?: string;
+}
+
+export interface SuggestReadingsResult {
+  entries: SuggestedReadingEntry[];
+  cancelled?: boolean;
+}
+
 export interface AiTaskProgressEvent {
-  task: 'cast' | 'translate';
+  task: 'cast' | 'translate' | 'readings';
   current: number;
   total: number;
   message: string;
@@ -492,6 +511,7 @@ export interface AozoraApi {
   saveAiSettings: (req: SaveAiSettingsRequest) => Promise<AiSettingsPublic>;
   checkLocalAi: (baseUrl?: string, apiKeyOverride?: string) => Promise<LocalAiCheckResult>;
   runAutoCast: (doc: AozoraDocument, targetLang?: string) => Promise<AutoCastResult>;
+  runSuggestReadings: (doc: AozoraDocument) => Promise<SuggestReadingsResult>;
   runTranslateDocument: (req: TranslateDocumentRequest) => Promise<TranslateDocumentResult>;
   cancelAiTask: () => Promise<void>;
   onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => () => void;

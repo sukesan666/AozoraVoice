@@ -47,6 +47,7 @@ const api: AozoraApi = {
     ipcRenderer.invoke('ai:checkLocal', baseUrl, apiKeyOverride),
   runAutoCast: (doc: AozoraDocument, targetLang?: string) =>
     ipcRenderer.invoke('ai:autoCast', doc, targetLang),
+  runSuggestReadings: (doc: AozoraDocument) => ipcRenderer.invoke('ai:suggestReadings', doc),
   runTranslateDocument: (req: TranslateDocumentRequest) => ipcRenderer.invoke('ai:translate', req),
   cancelAiTask: () => ipcRenderer.invoke('ai:cancel'),
   onAiProgress: (listener: (event: AiTaskProgressEvent) => void) => {

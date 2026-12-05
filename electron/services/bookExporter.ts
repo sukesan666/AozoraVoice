@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { applyDictionaryToMorphemes } from '../../src/shared/morphemeDictionary';
+import { applyRubyHintsAndDictionary } from '../../src/shared/morphemeDictionary';
 import type {
   AozoraDocument,
   BookExportContentMode,
@@ -319,13 +319,19 @@ export async function exportBookFile(req: ExportBookRequest): Promise<ExportBook
   if (rubyMode !== 'none') {
     const texts = req.document.lines.map((l) => l.displayText.trim()).filter(Boolean);
     const rawMap = await analyzeMorphemesBatch(texts);
-    if (req.dictionary && req.dictionary.length > 0) {
-      morphemeMap = {};
-      for (const [k, tokens] of Object.entries(rawMap)) {
-        morphemeMap[k] = applyDictionaryToMorphemes(tokens, req.dictionary) ?? tokens;
+    morphemeMap = {};
+    const hintsByText = new Map<string, Array<{ surface: string; reading: string }>>();
+    for (const l of req.document.lines) {
+      if (l.rubyHints && l.rubyHints.length > 0) {
+        const key = l.displayText.trim();
+        const prev = hintsByText.get(key) ?? [];
+        hintsByText.set(key, [...prev, ...l.rubyHints]);
       }
-    } else {
-      morphemeMap = rawMap;
+    }
+    const dict = req.dictionary ?? [];
+    for (const [k, tokens] of Object.entries(rawMap)) {
+      morphemeMap[k] =
+        applyRubyHintsAndDictionary(tokens, hintsByText.get(k), dict) ?? tokens;
     }
   }
 
