@@ -595,7 +595,13 @@ export default function App() {
       };
       await window.aozoraApi.saveLibraryBook(project);
       saveLastOpenedBook({ kind: 'library', id: project.id });
-      setHasUnsavedChanges(false);
+      // 保存している間に編集が入っていたら、その編集はまだ保存されていないので「未保存」のままにする
+      const unchangedDuringSave =
+        documentRef.current === doc &&
+        charactersRef.current === project.characters &&
+        bookDictionaryRef.current === project.dictionary &&
+        voiceSettingsRef.current.characterVoiceMap === settings.characterVoiceMap;
+      if (unchangedDuringSave) setHasUnsavedChanges(false);
       await refreshLibrary();
       setInfoMessage({ key: 'notice.savedLibrary', params: { title: doc.title } });
       return true;
@@ -1304,10 +1310,18 @@ export default function App() {
         };
       });
 
-      // 翻訳完了後に3段カードの翻訳表示を自動でONにする
-      if (!displaySettings.showTranslation) {
-        handleDisplaySettingsChange({ ...displaySettings, showTranslation: true });
-      }
+      // 翻訳完了後に3段カードの翻訳表示を自動でONにする。
+      // 翻訳中に変えた表示設定（文字の大きさなど）を古い値で上書きしないよう、最新の設定に対して変更する
+      setDisplaySettings((prev) => {
+        if (prev.showTranslation) return prev;
+        const next = { ...prev, showTranslation: true };
+        try {
+          localStorage.setItem(DISPLAY_SETTINGS_KEY, JSON.stringify(next));
+        } catch {
+          // 無視
+        }
+        return next;
+      });
       if (res.translatedCount > 0) {
         setHasUnsavedChanges(true);
       }
