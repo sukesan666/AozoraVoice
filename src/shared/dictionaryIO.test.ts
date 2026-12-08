@@ -61,4 +61,18 @@ describe('dictionaryIO', () => {
     expect(parsed).toHaveLength(3);
     expect(parsed[1]).toEqual({ surface: 'メロス', reading: '', romaji: 'Melos' });
   });
+
+  it('「#」で始まる言葉やタブを含む言葉も、書き出し→取り込みで失われない', () => {
+    const entries: DictionaryEntry[] = [
+      { id: '1', surface: '#1', reading: 'いち' },
+      { id: '2', surface: 'a	b', reading: 'えーびー' },
+      { id: '3', surface: '吾輩', reading: 'わがはい' },
+    ];
+    const parsed = parseImportedDictionary(exportDictionaryToCsv(entries));
+    expect(parsed).toEqual([
+      { surface: '#1', reading: 'いち' },
+      { surface: 'a	b', reading: 'えーびー' },
+      { surface: '吾輩', reading: 'わがはい' },
+    ]);
+  });
 });

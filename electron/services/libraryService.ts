@@ -68,7 +68,7 @@ export async function saveLibraryBook(
 
   await fs.mkdir(libraryDir, { recursive: true });
   const targetPath = path.join(libraryDir, `${safeId}.json`);
-  const tmpPath = `${targetPath}.tmp`;
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
 
   await fs.writeFile(tmpPath, JSON.stringify(normalized, null, 2), 'utf-8');
   await fs.rename(tmpPath, targetPath);

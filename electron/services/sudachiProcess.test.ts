@@ -4,12 +4,12 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SudachiProcessManager } from './sudachiService';
 
-// 「slow」を含む行だけ3秒遅れて返す、Sudachi の出力形式をまねた試験用プログラム
+// 「slow」を含む行だけ8秒遅れて返す、Sudachi の出力形式をまねた試験用プログラム
 const FAKE_ANALYZER = `
 const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const out = () => process.stdout.write(line + '\\t名詞,普通名詞\\t' + line + '\\t' + line + '\\tヨミ\\t0\\t[]\\nEOS\\n');
-  if (line.includes('slow')) setTimeout(out, 3000); else out();
+  if (line.includes('slow')) setTimeout(out, 8000); else out();
 });
 `;
 
@@ -26,7 +26,7 @@ describe('SudachiProcessManager', () => {
   });
 
   it('1件が時間切れになっても、次の要求は新しいプロセスで正しく処理される', async () => {
-    const manager = new SudachiProcessManager(200);
+    const manager = new SudachiProcessManager(2000);
     manager.configure({ command: process.execPath, args: [script] });
     try {
       await manager.analyze('warmup');
@@ -41,5 +41,5 @@ describe('SudachiProcessManager', () => {
     } finally {
       manager.shutdown();
     }
-  }, 20000);
+  }, 30000);
 });

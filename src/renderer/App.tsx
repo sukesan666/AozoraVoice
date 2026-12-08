@@ -1583,10 +1583,20 @@ export default function App() {
     scope: 'book' | 'global' = 'book',
   ) => {
     if (items.length === 0) return;
-    let added = 0;
-    let updated = 0;
     const useBook = scope === 'book' && Boolean(documentRef.current);
     const targetSetter = useBook ? setBookDictionary : setDictionary;
+    // 件数は今の辞書をもとに先に数える（React の更新処理の中で数えると、回数が不確かになるため）
+    const existingSurfaces = new Set((useBook ? bookDictionary : dictionary).map((e) => e.surface));
+    let added = 0;
+    let updated = 0;
+    for (const item of items) {
+      if (existingSurfaces.has(item.surface)) {
+        updated++;
+      } else {
+        existingSurfaces.add(item.surface);
+        added++;
+      }
+    }
     targetSetter((prev) => {
       const next = [...prev];
       const bySurface = new Map<string, number>();
@@ -1600,7 +1610,6 @@ export default function App() {
             reading: item.reading,
             romaji: item.romaji,
           };
-          updated++;
         } else {
           bySurface.set(item.surface, next.length);
           next.push({
@@ -1609,7 +1618,6 @@ export default function App() {
             reading: item.reading,
             ...(item.romaji ? { romaji: item.romaji } : {}),
           });
-          added++;
         }
       }
       return next;

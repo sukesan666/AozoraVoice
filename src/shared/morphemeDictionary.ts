@@ -95,6 +95,21 @@ export function kanaToHepburnRomajiSimple(kana: string): string {
   return out;
 }
 
+/** 漢字を含まない文字列なら、その読み（ひらがな）を返す。漢字を含む場合は読みが分からないので null */
+function plainReading(text: string): string | null {
+  return KANJI_REGEX.test(text) ? null : katakanaToHiragana(text);
+}
+
+function makePieceToken(base: MorphemeToken, surface: string, hiragana: string): MorphemeToken {
+  return {
+    ...base,
+    surface,
+    hiragana,
+    romaji: kanaToHepburnRomajiSimple(hiragana),
+    hasKanji: KANJI_REGEX.test(surface),
+  };
+}
+
 /**
  * 読み辞書を形態素トークン列へ適用する。
  * - トークン境界をまたぐ単語（例: 2トークンに分割された固有名詞）も最長一致で1トークンへ統合して上書き
@@ -193,32 +208,87 @@ export function applyDictionaryToMorphemes(
       continue;
     }
 
-    // トークンの途中からマッチが始まる場合、前半を切り出して残す
-    if (curTok.start < curMatch.start) {
-      const prefix = curTok.token.surface.slice(0, curMatch.start - curTok.start);
-      result.push({
-        ...curTok.token,
-        surface: prefix,
-        hiragana: katakanaToHiragana(prefix),
-        romaji: kanaToHepburnRomajiSimple(prefix),
-        hasKanji: KANJI_REGEX.test(prefix),
-      });
+    const entry = curMatch.entry;
+    const readingTrimmed = entry.reading.trim();
+    const romajiTrimmed = entry.romaji?.trim() ?? '';
+    const entryHiragana = readingTrimmed ? katakanaToHiragana(readingTrimmed) : null;
+
+    // マッチ範囲に重なる最後のトークンを先に調べる
+    let lastIdx = tokIdx;
+    while (lastIdx + 1 < tokenRanges.length && tokenRanges[lastIdx + 1].start < curMatch.end) {
+      lastIdx++;
     }
+    const lastTokPeek = tokenRanges[lastIdx];
+
+    // トークンの途中で切る場合、切り残した部分の読みを元トークンの読みから割り出す。
+    // 割り出せない（漢字の部分の読みが分からない）ときは、漢字がそのまま読みに混ざるのを防ぐため、この登録語は当てはめない。
+    let prefixPiece: MorphemeToken | null = null;
+    if (curTok.start < curMatch.start) {
+      const cut = curMatch.start - curTok.start;
+      const prefix = curTok.token.surface.slice(0, cut);
+      const tail = curTok.token.surface.slice(cut);
+      let tailReading: string | null = plainReading(tail);
+      if (tailReading === null && curMatch.end <= curTok.end && entryHiragana !== null) {
+        // 登録語がこのトークンの中に収まっている: 残り = 登録語 + 後ろの部分
+        const after = curTok.token.surface.slice(curMatch.end - curTok.start);
+        const afterReading = plainReading(after);
+        if (afterReading !== null) tailReading = entryHiragana + afterReading;
+      }
+      let prefixReading: string | null = null;
+      if (tailReading !== null && curTok.token.hiragana.endsWith(tailReading)) {
+        prefixReading = curTok.token.hiragana.slice(0, curTok.token.hiragana.length - tailReading.length);
+      }
+      if (prefixReading === null) prefixReading = plainReading(prefix);
+      if (prefixReading === null) {
+        matchIdx++;
+        continue;
+      }
+      prefixPiece = makePieceToken(curTok.token, prefix, prefixReading);
+    }
+
+    let suffixPiece: { token: MorphemeToken; start: number; end: number } | null = null;
+    if (lastTokPeek.end > curMatch.end) {
+      const cut = curMatch.end - lastTokPeek.start;
+      const head = lastTokPeek.token.surface.slice(0, cut);
+      const suffix = lastTokPeek.token.surface.slice(cut);
+      let headReading: string | null = plainReading(head);
+      if (headReading === null && entryHiragana !== null) {
+        if (curMatch.start === lastTokPeek.start) {
+          headReading = entryHiragana;
+        } else if (curMatch.start > lastTokPeek.start) {
+          // 登録語がこのトークンの中に収まっている: 頭 = 前の部分 + 登録語
+          const before = lastTokPeek.token.surface.slice(0, curMatch.start - lastTokPeek.start);
+          const beforeReading = plainReading(before);
+          if (beforeReading !== null) headReading = beforeReading + entryHiragana;
+        }
+      }
+      let suffixReading: string | null = null;
+      if (headReading !== null && lastTokPeek.token.hiragana.startsWith(headReading)) {
+        suffixReading = lastTokPeek.token.hiragana.slice(headReading.length);
+      }
+      if (suffixReading === null) suffixReading = plainReading(suffix);
+      if (suffixReading === null) {
+        matchIdx++;
+        continue;
+      }
+      suffixPiece = {
+        token: makePieceToken(lastTokPeek.token, suffix, suffixReading),
+        start: curMatch.end,
+        end: lastTokPeek.end,
+      };
+    }
+
+    if (prefixPiece) result.push(prefixPiece);
 
     // マッチ範囲に重なる全トークンを収集
     const coveredTokens: MorphemeToken[] = [];
-    let lastTok = curTok;
-    while (tokIdx < tokenRanges.length && tokenRanges[tokIdx].start < curMatch.end) {
-      lastTok = tokenRanges[tokIdx];
-      coveredTokens.push(lastTok.token);
+    while (tokIdx <= lastIdx) {
+      coveredTokens.push(tokenRanges[tokIdx].token);
       tokIdx++;
     }
 
-    const entry = curMatch.entry;
     const origHiragana = coveredTokens.map((t) => t.hiragana).join('');
     const origRomaji = coveredTokens.map((t) => t.romaji).join('');
-    const readingTrimmed = entry.reading.trim();
-    const romajiTrimmed = entry.romaji?.trim() ?? '';
 
     const hiragana = readingTrimmed ? katakanaToHiragana(readingTrimmed) : origHiragana;
     const romaji = romajiTrimmed
@@ -237,20 +307,9 @@ export function applyDictionaryToMorphemes(
     });
 
     // 最後のトークンがマッチ終端より後ろにはみ出している場合、後半を切り出して残す
-    if (lastTok.end > curMatch.end) {
-      const suffix = lastTok.token.surface.slice(curMatch.end - lastTok.start);
-      // 後半に後続マッチが重なる可能性があるため、未処理トークンとして差し戻す
-      tokenRanges.splice(tokIdx, 0, {
-        token: {
-          ...lastTok.token,
-          surface: suffix,
-          hiragana: katakanaToHiragana(suffix),
-          romaji: kanaToHepburnRomajiSimple(suffix),
-          hasKanji: KANJI_REGEX.test(suffix),
-        },
-        start: curMatch.end,
-        end: lastTok.end,
-      });
+    // （後半に後続マッチが重なる可能性があるため、未処理トークンとして差し戻す）
+    if (suffixPiece) {
+      tokenRanges.splice(tokIdx, 0, suffixPiece);
     }
 
     matchIdx++;

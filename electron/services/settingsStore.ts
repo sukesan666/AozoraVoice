@@ -80,9 +80,17 @@ function decryptSecret(encrypted?: string, plain?: string): string | undefined {
   return plain;
 }
 
+class CorruptSettingsError extends Error {}
+
 async function readStore(filePath: string): Promise<StoredSettingsFile> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(filePath, 'utf-8');
+    raw = await fs.readFile(filePath, 'utf-8');
+  } catch {
+    // ファイルがまだ無い（初回起動など）
+    return { ...DEFAULT_STORED, encryptedKeys: {}, plainKeys: {} };
+  }
+  try {
     const parsed = JSON.parse(raw) as Partial<StoredSettingsFile>;
     const rawGeminiModel = parsed.geminiModel?.trim();
     const geminiModel =
@@ -99,13 +107,35 @@ async function readStore(filePath: string): Promise<StoredSettingsFile> {
       plainKeys: { ...(parsed.plainKeys ?? {}) },
     };
   } catch {
+    throw new CorruptSettingsError('AI 設定ファイルが壊れています。');
+  }
+}
+
+/** 表示用の読み込み：壊れていれば初期設定として扱う（ファイル自体には触らない） */
+async function readStoreForDisplay(filePath: string): Promise<StoredSettingsFile> {
+  try {
+    return await readStore(filePath);
+  } catch (err) {
+    if (!(err instanceof CorruptSettingsError)) throw err;
     return { ...DEFAULT_STORED, encryptedKeys: {}, plainKeys: {} };
+  }
+}
+
+/** 書き込み途中で止まってもファイルが壊れないよう、一時ファイルに書いてから入れ替える */
+async function writeStoreAtomic(filePath: string, stored: StoredSettingsFile): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, JSON.stringify(stored, null, 2), 'utf-8');
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
   }
 }
 
 export async function getResolvedAiSecrets(userDataDir: string): Promise<ResolvedAiSecrets> {
   const filePath = path.join(userDataDir, 'ai-settings.json');
-  const stored = await readStore(filePath);
+  const stored = await readStoreForDisplay(filePath);
   return {
     llmProvider: stored.llmProvider,
     translationProvider: stored.translationProvider,
@@ -141,7 +171,15 @@ export async function saveAiSettings(
   req: SaveAiSettingsRequest,
 ): Promise<AiSettingsPublic> {
   const filePath = path.join(userDataDir, 'ai-settings.json');
-  const stored = await readStore(filePath);
+  let stored: StoredSettingsFile;
+  try {
+    stored = await readStore(filePath);
+  } catch (err) {
+    if (!(err instanceof CorruptSettingsError)) throw err;
+    // 壊れたファイルは上書きで失わないよう、別名で残してから新しく作り直す
+    await fs.copyFile(filePath, `${filePath}.broken-${Date.now()}`).catch(() => {});
+    stored = { ...DEFAULT_STORED, encryptedKeys: {}, plainKeys: {} };
+  }
 
   if (req.llmProvider) stored.llmProvider = req.llmProvider;
   if (req.translationProvider) stored.translationProvider = req.translationProvider;
@@ -182,7 +220,7 @@ export async function saveAiSettings(
   updateKey('local', req.localApiKey);
 
   await fs.mkdir(userDataDir, { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(stored, null, 2), 'utf-8');
+  await writeStoreAtomic(filePath, stored);
 
   return getPublicAiSettings(userDataDir);
 }

@@ -7,16 +7,24 @@ export interface ImportedDictionaryItem {
 }
 
 function escapeCsvField(value: string): string {
-  if (/[",\r\n]/.test(value)) {
+  // 「#」始まりは取り込み時に説明行と見なされ、タブは区切り文字と見なされるため、どちらも引用符で囲む
+  if (/[",\t\r\n]/.test(value) || value.startsWith('#')) {
     return `"${value.replace(/"/g, '""')}"`;
   }
   return value;
 }
 
-function parseCsvLine(line: string, delimiter: ',' | '\t'): string[] {
-  if (delimiter === '\t') {
-    return line.split('\t').map((s) => s.trim());
+/** 引用符の外にタブがあれば TSV とみなす */
+function hasUnquotedTab(line: string): boolean {
+  let inQuote = false;
+  for (const ch of line) {
+    if (ch === '"') inQuote = !inQuote;
+    else if (ch === '\t' && !inQuote) return true;
   }
+  return false;
+}
+
+function parseCsvLine(line: string, delimiter: ',' | '\t'): string[] {
   const fields: string[] = [];
   let cur = '';
   let inQuote = false;
@@ -29,7 +37,7 @@ function parseCsvLine(line: string, delimiter: ',' | '\t'): string[] {
       } else {
         inQuote = !inQuote;
       }
-    } else if (ch === ',' && !inQuote) {
+    } else if (ch === delimiter && !inQuote) {
       fields.push(cur.trim());
       cur = '';
     } else {
@@ -185,7 +193,7 @@ export function parseImportedDictionary(rawContent: string): ImportedDictionaryI
     const line = lines[i].trim();
     if (!line || line.startsWith('#')) continue;
 
-    const delimiter: ',' | '\t' = line.includes('\t') ? '\t' : ',';
+    const delimiter: ',' | '\t' = hasUnquotedTab(line) ? '\t' : ',';
     const cols = parseCsvLine(line, delimiter);
     const surface = (cols[0] ?? '').trim();
     const reading = (cols[1] ?? '').trim();

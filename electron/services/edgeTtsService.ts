@@ -154,7 +154,13 @@ export async function getEdgeTtsVoices(): Promise<TtsVoiceOption[]> {
 
 export async function checkEdgeTts(): Promise<{ connected: boolean; version?: string; error?: string }> {
   try {
-    const voices = await getEdgeTtsVoices();
+    // 予備の話者一覧に頼らず、実際に Microsoft のサーバーへ問い合わせて確かめる
+    const tts = new MsEdgeTTS({ connectionTimeoutMs: 8000 });
+    const voices = formatEdgeVoices(await tts.getVoices());
+    if (voices.length === 0) {
+      return { connected: false, error: 'Edge TTS の話者一覧を取得できませんでした。' };
+    }
+    cachedVoices = voices;
     return {
       connected: true,
       version: `無料・${voices.length}話者`,

@@ -34,7 +34,17 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    // 本文（音声データなど）を受け取り終わるまで時間切れの見張りを続ける。
+    // 返事の途中でエンジンが止まっても、いつまでも待ち続けないようにするため。
+    const body = await res.arrayBuffer();
+    // 204 などの「本文なし」の応答に本文を付けると Response が作れないため null にする
+    const nullBodyStatus = [101, 204, 205, 304].includes(res.status);
+    return new Response(nullBodyStatus ? null : body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
   } finally {
     clearTimeout(timer);
   }
