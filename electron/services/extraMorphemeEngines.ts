@@ -267,15 +267,23 @@ class ResidentLineProcessManager {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
 
-    child.stdout.on('data', (chunk: string) => this.handleStdoutChunk(chunk));
+    // 時間切れなどで止めた古いプロセスからの出力・終了通知は無視する
+    // （新しいプロセスで処理中の要求を巻き込んで失敗させたり、結果が混ざったりしないように）
+    child.stdout.on('data', (chunk: string) => {
+      if (this.proc !== child) return;
+      this.handleStdoutChunk(chunk);
+    });
     child.stderr.on('data', (chunk: string) => {
+      if (this.proc !== child) return;
       this.stderrTail = (this.stderrTail + chunk).slice(-600);
     });
     child.on('error', (err) => {
+      if (this.proc !== child) return;
       this.handleFailure(new Error(`Spawn error: ${err.message}`));
     });
     child.on('exit', (code, signal) => {
-      if (this.proc === child) this.proc = null;
+      if (this.proc !== child) return;
+      this.proc = null;
       if (this.shuttingDown) return;
       this.consecutiveCrashes += 1;
       this.handleFailure(
@@ -523,6 +531,84 @@ function findFileRecursive(dir: string, predicate: (filePath: string) => boolean
   return null;
 }
 
+function getGinzaVenvDir(): string | null {
+  return configuredUserDataDir ? path.join(configuredUserDataDir, 'ginza-venv') : null;
+}
+
+function getGinzaVenvPython(): string | null {
+  const venvDir = getGinzaVenvDir();
+  if (!venvDir) return null;
+  const p =
+    process.platform === 'win32'
+      ? path.join(venvDir, 'Scripts', 'python.exe')
+      : path.join(venvDir, 'bin', 'python');
+  return fs.existsSync(p) ? p : null;
+}
+
+/** GiNZA 実行用 Python：アプリ専用の仮想環境を優先し、無ければ既存の Python（以前の導入分）を使う */
+function resolveGinzaPython(): { command: string; prefixArgs: string[] } | null {
+  const venvPy = getGinzaVenvPython();
+  if (venvPy) return { command: venvPy, prefixArgs: [] };
+  return resolvePythonCommand();
+}
+
+function resolveTarCommand(): string {
+  if (process.platform === 'win32' && process.env.SystemRoot) {
+    const sysTar = path.join(process.env.SystemRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(sysTar)) return sysTar;
+  }
+  return 'tar';
+}
+
+/** 外部コマンドを非同期で実行（UI を固めない） */
+function runCommandAsync(command: string, args: string[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true });
+    activeInstallChild = child;
+    let logTail = '';
+    const collect = (buf: Buffer) => {
+      logTail = (logTail + buf.toString('utf8')).slice(-600);
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    child.on('error', (err) => {
+      if (activeInstallChild === child) activeInstallChild = null;
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      if (activeInstallChild === child) activeInstallChild = null;
+      if (code === 0) resolve();
+      else reject(new Error(`${path.basename(command)} が失敗しました (code=${code}): ${logTail.slice(-240)}`));
+    });
+  });
+}
+
+/**
+ * 一時フォルダに展開してから本来の場所へ移す。
+ * 途中で失敗・中断しても、本来の場所に「中途半端なファイル」が残らないようにする。
+ */
+async function extractViaStaging(
+  finalDir: string,
+  extract: (stagingDir: string) => Promise<void>,
+): Promise<void> {
+  if (!configuredUserDataDir) throw new Error('userData ディレクトリが初期化されていません。');
+  const stagingRoot = path.join(configuredUserDataDir, 'morpheme-staging');
+  const stagingDir = path.join(stagingRoot, `${path.basename(finalDir)}-${Date.now()}`);
+  await fsp.mkdir(stagingDir, { recursive: true });
+  try {
+    await extract(stagingDir);
+    await fsp.mkdir(finalDir, { recursive: true });
+    const entries = await fsp.readdir(stagingDir);
+    for (const name of entries) {
+      const target = path.join(finalDir, name);
+      await fsp.rm(target, { recursive: true, force: true });
+      await fsp.rename(path.join(stagingDir, name), target);
+    }
+  } finally {
+    await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 function resolveExecutableOnPath(names: string[]): string | null {
   const checker = process.platform === 'win32' ? 'where' : 'which';
   for (const name of names) {
@@ -652,7 +738,7 @@ function resolvePythonCommand(): { command: string; prefixArgs: string[] } | nul
 
 function detectGinzaModel(forceRecheck = false): 'ja_ginza_electra' | 'ja_ginza' | null {
   if (!forceRecheck && cachedGinzaModel !== undefined) return cachedGinzaModel;
-  const py = resolvePythonCommand();
+  const py = resolveGinzaPython();
   if (!py) {
     cachedGinzaModel = null;
     return null;
@@ -716,7 +802,7 @@ export function refreshExtraMorphemeConfigurations(forceRecheckPython = false) {
   }
 
   // GiNZA
-  const py = resolvePythonCommand();
+  const py = resolveGinzaPython();
   const ginzaModel = detectGinzaModel(forceRecheckPython);
   if (py && ginzaModel) {
     ginzaManager.configure({
@@ -736,7 +822,7 @@ export function getExtraMorphemeEngineStatuses(): Record<
   const vibDict = resolveVibratoDict();
   const linBin = resolveLinderaBinary();
   const linDict = resolveLinderaDictDir();
-  const py = resolvePythonCommand();
+  const py = resolveGinzaPython();
   const ginzaModel = detectGinzaModel(false);
 
   return {
@@ -852,6 +938,10 @@ async function downloadFileWithProgress(
   } finally {
     await fileHandle.close();
   }
+  if (totalBytes > 0 && received < totalBytes) {
+    await fsp.rm(destPath, { force: true }).catch(() => {});
+    throw new Error(`${label} のダウンロードが途中で切れました。もう一度お試しください。`);
+  }
 }
 
 export async function installExtraMorphemeEngine(
@@ -871,8 +961,9 @@ export async function installExtraMorphemeEngine(
   try {
     if (engine === 'vibrato') {
       const vibDir = path.join(configuredUserDataDir, 'vibrato');
-      await fsp.mkdir(vibDir, { recursive: true });
-      const archivePath = path.join(vibDir, 'unidic-cwj-3_1_1.tar.xz');
+      const downloadDir = path.join(configuredUserDataDir, 'morpheme-staging');
+      await fsp.mkdir(downloadDir, { recursive: true });
+      const archivePath = path.join(downloadDir, 'unidic-cwj-3_1_1.tar.xz');
       try {
         await downloadFileWithProgress(
           VIBRATO_UNIDIC_CWJ_URL,
@@ -889,13 +980,9 @@ export async function installExtraMorphemeEngine(
           percent: 92,
           message: 'UniDic-CWJ 3.1.1 辞書を展開中...',
         });
-        const tarRes = spawnSync('tar', ['-xf', archivePath, '-C', vibDir], {
-          encoding: 'utf8',
-          windowsHide: true,
-        });
-        if (tarRes.status !== 0) {
-          throw new Error(`tar 展開に失敗しました: ${tarRes.stderr || tarRes.stdout}`);
-        }
+        await extractViaStaging(vibDir, (stagingDir) =>
+          runCommandAsync(resolveTarCommand(), ['-xf', archivePath, '-C', stagingDir]),
+        );
       } finally {
         await fsp.rm(archivePath, { force: true }).catch(() => {});
       }
@@ -937,8 +1024,10 @@ export async function installExtraMorphemeEngine(
             percent: 28,
             message: 'Lindera バイナリを展開中...',
           });
-          const zip = new AdmZip(binZip);
-          zip.extractAllTo(linDir, true);
+          await extractViaStaging(linDir, async (stagingDir) => {
+            const zip = new AdmZip(binZip);
+            zip.extractAllTo(stagingDir, true);
+          });
           if (process.platform !== 'win32') {
             const bin = resolveLinderaBinary();
             if (bin) await fsp.chmod(bin, 0o755).catch(() => {});
@@ -967,8 +1056,10 @@ export async function installExtraMorphemeEngine(
             percent: 94,
             message: 'Lindera UniDic-CWJ 辞書を展開中...',
           });
-          const zip = new AdmZip(dictZip);
-          zip.extractAllTo(dictDir, true);
+          await extractViaStaging(dictDir, async (stagingDir) => {
+            const zip = new AdmZip(dictZip);
+            zip.extractAllTo(stagingDir, true);
+          });
         } finally {
           await fsp.rm(dictZip, { force: true }).catch(() => {});
         }
@@ -985,10 +1076,25 @@ export async function installExtraMorphemeEngine(
     }
 
     if (engine === 'ginza') {
-      const py = resolvePythonCommand();
-      if (!py) {
-        throw new Error('Python 3 が見つかりません。Python 3.10+ をインストールしてください。');
+      const sysPy = resolvePythonCommand();
+      const venvDir = getGinzaVenvDir();
+      if (!venvDir) throw new Error('userData ディレクトリが初期化されていません。');
+      if (!getGinzaVenvPython()) {
+        if (!sysPy) {
+          throw new Error('Python 3 が見つかりません。Python 3.10+ をインストールしてください。');
+        }
+        onProgress?.({
+          engine: 'ginza',
+          phase: 'installing',
+          percent: 8,
+          message: 'GiNZA 専用の Python 環境を作成中...',
+        });
+        await fsp.rm(venvDir, { recursive: true, force: true }).catch(() => {});
+        await runCommandAsync(sysPy.command, [...sysPy.prefixArgs, '-m', 'venv', venvDir]);
       }
+      const venvPy = getGinzaVenvPython();
+      if (!venvPy) throw new Error('GiNZA 専用の Python 環境を作成できませんでした。');
+      const py = { command: venvPy, prefixArgs: [] as string[] };
       onProgress?.({
         engine: 'ginza',
         phase: 'installing',

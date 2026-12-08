@@ -148,25 +148,46 @@ function loadDictionary(): DictionaryEntry[] {
   }
 }
 
-function loadBookDictionaryForDoc(docId: string): DictionaryEntry[] {
+type DocStorageTarget = Pick<AozoraDocument, 'id' | 'sourceUrl' | 'sourceType' | 'title'>;
+
+/**
+ * しおり・作品専用辞書を保存するときのキー。
+ * 作品IDは読み込むたびに新しく作られるため、ライブラリに保存していない作品（URL・ファイル・サンプル）は
+ * IDだけだと次回の起動で見つからない。そこで「読み込み元（URL・ファイルの場所）」のキーにも同じ内容を保存し、
+ * 読み込むときは「作品ID → 読み込み元」の順に探す。
+ */
+function getDocStorageKeys(doc: DocStorageTarget): string[] {
+  const sourceKey = doc.sourceUrl
+    ? `src:${doc.sourceUrl}`
+    : `src:${doc.sourceType}:${doc.title}`;
+  return [doc.id, sourceKey];
+}
+
+function loadBookDictionaryForDoc(doc: DocStorageTarget): DictionaryEntry[] {
   try {
     const raw = localStorage.getItem(BOOK_DICTIONARIES_STORAGE_KEY);
     if (!raw) return [];
     const map = JSON.parse(raw) as Record<string, unknown>;
-    return sanitizeDictionaryArray(map[docId]);
+    for (const key of getDocStorageKeys(doc)) {
+      const entries = sanitizeDictionaryArray(map[key]);
+      if (entries.length > 0) return entries;
+    }
+    return [];
   } catch {
     return [];
   }
 }
 
-function saveBookDictionaryForDoc(docId: string, entries: DictionaryEntry[]) {
+function saveBookDictionaryForDoc(doc: DocStorageTarget, entries: DictionaryEntry[]) {
   try {
     const raw = localStorage.getItem(BOOK_DICTIONARIES_STORAGE_KEY);
     const map = raw ? (JSON.parse(raw) as Record<string, DictionaryEntry[]>) : {};
-    if (entries.length > 0) {
-      map[docId] = entries;
-    } else {
-      delete map[docId];
+    for (const key of getDocStorageKeys(doc)) {
+      if (entries.length > 0) {
+        map[key] = entries;
+      } else {
+        delete map[key];
+      }
     }
     localStorage.setItem(BOOK_DICTIONARIES_STORAGE_KEY, JSON.stringify(map));
   } catch {
@@ -185,23 +206,28 @@ function mergeTwoLayerDictionaries(
   return [...bookDict, ...globalDict.filter((e) => !bookSurfaces.has(e.surface))];
 }
 
-function loadBookmarkForDoc(docId: string): number | null {
+function loadBookmarkForDoc(doc: DocStorageTarget): number | null {
   try {
     const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
     if (!raw) return null;
     const map = JSON.parse(raw) as Record<string, number>;
-    const val = map[docId];
-    return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : null;
+    for (const key of getDocStorageKeys(doc)) {
+      const val = map[key];
+      if (typeof val === 'number' && Number.isInteger(val) && val >= 0) return val;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function saveBookmarkForDoc(docId: string, lineIndex: number) {
+function saveBookmarkForDoc(doc: DocStorageTarget, lineIndex: number) {
   try {
     const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
     const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    map[docId] = lineIndex;
+    for (const key of getDocStorageKeys(doc)) {
+      map[key] = lineIndex;
+    }
     localStorage.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // 無視
@@ -619,8 +645,16 @@ export default function App() {
   // 作品専用辞書を作品IDごとに localStorage へ自動保存
   useEffect(() => {
     if (!document?.id) return;
-    saveBookDictionaryForDoc(document.id, bookDictionary);
-  }, [document?.id, bookDictionary]);
+    saveBookDictionaryForDoc(
+      {
+        id: document.id,
+        sourceUrl: document.sourceUrl,
+        sourceType: document.sourceType,
+        title: document.title,
+      },
+      bookDictionary,
+    );
+  }, [document?.id, document?.sourceUrl, document?.sourceType, document?.title, bookDictionary]);
 
   // 「翻訳を読む」モード切替・翻訳言語変更時に、Google TTS / Microsoft Edge TTS / Voiceger の話者を自動追従
   const prevAutoLangKeyRef = useRef<string>(`${speechSource}:${displaySettings.translationLang}`);
@@ -679,12 +713,12 @@ export default function App() {
             const rawBm =
               typeof project.lastLineIndex === 'number'
                 ? project.lastLineIndex
-                : loadBookmarkForDoc(project.document.id);
+                : loadBookmarkForDoc(project.document);
             setBookmarkIndex(
               rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
             );
             setCharacters(project.characters ?? []);
-            const localBookDict = loadBookDictionaryForDoc(project.document.id);
+            const localBookDict = loadBookDictionaryForDoc(project.document);
             const savedProjectDict = sanitizeDictionaryArray(project.dictionary);
             setBookDictionary(
               savedProjectDict.length > 0
@@ -706,8 +740,8 @@ export default function App() {
           try {
             const doc = await window.aozoraApi.loadFromUrl(lastBook.url);
             setDocument(doc);
-            setBookDictionary(loadBookDictionaryForDoc(doc.id));
-            const urlBm = loadBookmarkForDoc(doc.id);
+            setBookDictionary(loadBookDictionaryForDoc(doc));
+            const urlBm = loadBookmarkForDoc(doc);
             setBookmarkIndex(urlBm !== null && urlBm < doc.lines.length ? urlBm : null);
             restored = true;
           } catch {
@@ -718,8 +752,8 @@ export default function App() {
         if (!restored) {
           const demo = await window.aozoraApi.loadBuiltInDemo();
           setDocument(demo);
-          setBookDictionary(loadBookDictionaryForDoc(demo.id));
-          const demoBm = loadBookmarkForDoc(demo.id);
+          setBookDictionary(loadBookDictionaryForDoc(demo));
+          const demoBm = loadBookmarkForDoc(demo);
           setBookmarkIndex(demoBm !== null && demoBm < demo.lines.length ? demoBm : null);
         }
 
@@ -897,7 +931,7 @@ export default function App() {
         setSynthesizingIndex(null);
         setPlayingIndex(index);
         setBookmarkIndex(index);
-        saveBookmarkForDoc(doc.id, index);
+        saveBookmarkForDoc(doc, index);
 
         if (continuous && !repeatSingleLineRef.current) {
           // 次の2行先までバックグラウンド先読みして文間の待ちを最小化
@@ -1335,8 +1369,8 @@ export default function App() {
   const resetForNewDocument = (doc: AozoraDocument, markUnsaved = false) => {
     clearAudioCache();
     setDocument(doc);
-    setBookDictionary(loadBookDictionaryForDoc(doc.id));
-    const savedBm = loadBookmarkForDoc(doc.id);
+    setBookDictionary(loadBookDictionaryForDoc(doc));
+    const savedBm = loadBookmarkForDoc(doc);
     setBookmarkIndex(savedBm !== null && savedBm < doc.lines.length ? savedBm : null);
     setCharacters([]);
     setSuggestedReadings([]);
@@ -1415,13 +1449,13 @@ export default function App() {
         const rawBm =
           typeof project.lastLineIndex === 'number'
             ? project.lastLineIndex
-            : loadBookmarkForDoc(project.document.id);
+            : loadBookmarkForDoc(project.document);
         setBookmarkIndex(
           rawBm !== null && rawBm >= 0 && rawBm < project.document.lines.length ? rawBm : null,
         );
         setCharacters(project.characters ?? []);
         setSuggestedReadings([]);
-        const localBookDict = loadBookDictionaryForDoc(project.document.id);
+        const localBookDict = loadBookDictionaryForDoc(project.document);
         const savedProjectDict = sanitizeDictionaryArray(project.dictionary);
         setBookDictionary(
           savedProjectDict.length > 0
@@ -1460,6 +1494,8 @@ export default function App() {
     }
     try {
       await window.aozoraApi.deleteLibraryBook(id);
+      // 開いている本そのものを消した場合は「保存済み」ではなくなる
+      if (document?.id === id) setHasUnsavedChanges(true);
       await refreshLibrary();
       setInfoMessage({ key: 'notice.deletedLibrary' });
     } catch (err) {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronRight,
@@ -60,6 +60,11 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   const [mode, setMode] = useState<'authors' | 'works'>('authors');
   const [selectedInitial, setSelectedInitial] = useState<string>('た'); // 太宰治など定番が見やすい初期値
   const [keyword, setKeyword] = useState('');
+  // 実際に検索に使う語（入力のたびではなく「検索」ボタン／Enter で確定したときだけ変わる）
+  const [submittedKeyword, setSubmittedKeyword] = useState('');
+  // 古い検索結果が後から届いて新しい結果を上書きしないための通し番号
+  const listRequestSeqRef = useRef(0);
+  const authorWorksRequestSeqRef = useRef(0);
   const [onlyModernKana, setOnlyModernKana] = useState(true);
   const [onlyPublicDomain, setOnlyPublicDomain] = useState(true);
 
@@ -91,15 +96,17 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   }, []);
 
   const fetchAuthors = useCallback(async () => {
+    const seq = ++listRequestSeqRef.current;
     setLoadingList(true);
     setError(null);
     try {
       const list = await window.aozoraApi.browseAozoraAuthors({
-        initial: keyword.trim() ? 'すべて' : selectedInitial,
-        keyword: keyword.trim() || undefined,
+        initial: submittedKeyword ? 'すべて' : selectedInitial,
+        keyword: submittedKeyword || undefined,
         onlyModernKana,
         onlyPublicDomain,
       });
+      if (seq !== listRequestSeqRef.current) return;
       setAuthors(list);
       await refreshStatus();
       // 選択中の作家が新しい一覧に無ければ先頭を自動選択
@@ -112,14 +119,16 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
         setAuthorWorks([]);
       }
     } catch (err) {
+      if (seq !== listRequestSeqRef.current) return;
       setError(err instanceof Error ? err.message : '作家一覧の取得に失敗しました。');
     } finally {
-      setLoadingList(false);
+      if (seq === listRequestSeqRef.current) setLoadingList(false);
     }
-  }, [keyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial]);
+  }, [submittedKeyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial]);
 
   const fetchAuthorWorks = useCallback(
     async (authorName: string) => {
+      const seq = ++authorWorksRequestSeqRef.current;
       setLoadingWorks(true);
       setError(null);
       try {
@@ -128,11 +137,13 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
           onlyModernKana,
           onlyPublicDomain,
         });
+        if (seq !== authorWorksRequestSeqRef.current) return;
         setAuthorWorks(list);
       } catch (err) {
+        if (seq !== authorWorksRequestSeqRef.current) return;
         setError(err instanceof Error ? err.message : '作品一覧の取得に失敗しました。');
       } finally {
-        setLoadingWorks(false);
+        if (seq === authorWorksRequestSeqRef.current) setLoadingWorks(false);
       }
     },
     [onlyModernKana, onlyPublicDomain],
@@ -140,27 +151,30 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
 
   const fetchWorks = useCallback(
     async (offset = 0, append = false) => {
+      const seq = ++listRequestSeqRef.current;
       setLoadingList(true);
       setError(null);
       try {
         const res = await window.aozoraApi.browseAozoraWorks({
-          initial: keyword.trim() ? 'すべて' : selectedInitial,
-          keyword: keyword.trim() || undefined,
+          initial: submittedKeyword ? 'すべて' : selectedInitial,
+          keyword: submittedKeyword || undefined,
           onlyModernKana,
           onlyPublicDomain,
           offset,
           limit: PAGE_SIZE,
         });
+        if (seq !== listRequestSeqRef.current) return;
         setWorks((prev) => (append ? [...prev, ...res.items] : res.items));
         setWorksTotal(res.total);
         await refreshStatus();
       } catch (err) {
+        if (seq !== listRequestSeqRef.current) return;
         setError(err instanceof Error ? err.message : '作品一覧の取得に失敗しました。');
       } finally {
-        setLoadingList(false);
+        if (seq === listRequestSeqRef.current) setLoadingList(false);
       }
     },
-    [keyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial],
+    [submittedKeyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial],
   );
 
   useEffect(() => {
@@ -170,7 +184,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
     } else {
       void fetchWorks(0, false);
     }
-  }, [open, mode, selectedInitial, onlyModernKana, onlyPublicDomain, fetchAuthors, fetchWorks]);
+  }, [open, mode, fetchAuthors, fetchWorks]);
 
   useEffect(() => {
     if (!open || mode !== 'authors' || !selectedAuthor) return;
@@ -199,6 +213,12 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
 
   const handleKeywordSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const next = keyword.trim();
+    if (next !== submittedKeyword) {
+      // 確定語が変わると上の useEffect が自動で取り直す
+      setSubmittedKeyword(next);
+      return;
+    }
     if (mode === 'authors') {
       void fetchAuthors();
     } else {
@@ -311,7 +331,10 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
               {keyword && (
                 <button
                   type="button"
-                  onClick={() => setKeyword('')}
+                  onClick={() => {
+                    setKeyword('');
+                    setSubmittedKeyword('');
+                  }}
                   className="rounded-lg bg-slate-800 px-2 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
                 >
                   {t('browser.clear')}
@@ -346,13 +369,14 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
             {KANA_GROUPS.map((group) => (
               <div key={group.rowLabel} className="inline-flex items-center gap-0.5">
                 {group.chars.map((ch) => {
-                  const active = !keyword.trim() && selectedInitial === ch;
+                  const active = !submittedKeyword && selectedInitial === ch;
                   return (
                     <button
                       key={ch}
                       type="button"
                       onClick={() => {
                         setKeyword('');
+                        setSubmittedKeyword('');
                         setSelectedInitial(ch);
                       }}
                       className={`min-w-7 rounded px-1.5 py-1 text-xs font-medium transition ${
@@ -399,7 +423,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
               <div className="flex w-72 shrink-0 flex-col border-r border-slate-800 bg-slate-950/40">
                 <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-2 text-xs text-slate-400">
                   <span>
-                    {keyword.trim() ? `検索「${keyword.trim()}」` : `「${selectedInitial}」の作家`}
+                    {submittedKeyword ? `検索「${submittedKeyword}」` : `「${selectedInitial}」の作家`}
                   </span>
                   <span className="font-mono text-slate-300">{authors.length}人</span>
                 </div>
@@ -525,7 +549,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
             <div className="flex flex-1 flex-col overflow-hidden">
               <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-2 text-xs text-slate-400">
                 <span>
-                  {keyword.trim() ? `検索「${keyword.trim()}」` : `「${selectedInitial}」の作品一覧`}
+                  {submittedKeyword ? `検索「${submittedKeyword}」` : `「${selectedInitial}」の作品一覧`}
                 </span>
                 <span className="font-mono text-slate-300">
                   {works.length.toLocaleString()} / {worksTotal.toLocaleString()} 作品

@@ -6,7 +6,7 @@ import AdmZip from 'adm-zip';
 import type { SudachiDownloadProgress, SudachiStatus } from '../../src/shared/types';
 
 export const SUDACHI_FULL_DICT_URL =
-  'http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict/sudachi-dictionary-latest-full.zip';
+  'https://d2ej7fkh96fzlu.cloudfront.net/sudachidict/sudachi-dictionary-latest-full.zip';
 
 export interface SudachiRawToken {
   surface: string;
@@ -173,22 +173,26 @@ export class SudachiProcessManager {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
 
+    // 時間切れなどで止めた古いプロセスからの出力・終了通知は無視する
+    // （新しいプロセスで処理中の要求を巻き込んで失敗させたり、結果が混ざったりしないように）
     child.stdout.on('data', (chunk: string) => {
+      if (this.proc !== child) return;
       this.handleStdoutChunk(chunk);
     });
 
     child.stderr.on('data', (chunk: string) => {
+      if (this.proc !== child) return;
       this.stderrTail = (this.stderrTail + chunk).slice(-600);
     });
 
     child.on('error', (err) => {
+      if (this.proc !== child) return;
       this.handleProcessFailure(new Error(`Sudachi spawn error: ${err.message}`));
     });
 
     child.on('exit', (code, signal) => {
-      if (this.proc === child) {
-        this.proc = null;
-      }
+      if (this.proc !== child) return;
+      this.proc = null;
       if (this.shuttingDown) return;
       this.consecutiveCrashes += 1;
       const reason = `Sudachi exited unexpectedly (code=${code}, signal=${signal})${
@@ -552,6 +556,9 @@ export async function downloadSudachiFullDictionary(
     } finally {
       await fileHandle.close();
     }
+    if (totalBytes > 0 && receivedBytes < totalBytes) {
+      throw new Error('SudachiDict full のダウンロードが途中で切れました。もう一度お試しください。');
+    }
 
     onProgress?.({
       phase: 'extracting',
@@ -568,8 +575,11 @@ export async function downloadSudachiFullDictionary(
       if (entry.isDirectory) continue;
       const base = path.basename(entry.entryName);
       if (base.endsWith('.dic')) {
+        // 書き込み途中で止まっても壊れた辞書が「導入済み」と判断されないよう、一時ファイル経由で置き換える
         const dest = path.join(sudachiDir, 'system_full.dic');
-        await fsp.writeFile(dest, entry.getData());
+        const tmpDest = `${dest}.partial`;
+        await fsp.writeFile(tmpDest, entry.getData());
+        await fsp.rename(tmpDest, dest);
         extractedDic = true;
       } else if (base === 'LEGAL' || base === 'LICENSE-2.0.txt') {
         await fsp.writeFile(path.join(sudachiDir, base), entry.getData());

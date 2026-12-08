@@ -204,13 +204,26 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
 /**
  * カタカナをひらがな・全角英数を半角小文字に正規化して検索しやすくする
  */
-function normalizeForSearch(input: string): string {
+function normalizeForSearchUncached(input: string): string {
   return input
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[\u30A1-\u30F6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60))
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+// カタログ約1.8万件を検索のたびに正規化し直さないよう、結果を覚えておく
+const NORMALIZE_CACHE_LIMIT = 300_000;
+const normalizeCache = new Map<string, string>();
+
+function normalizeForSearch(input: string): string {
+  const cached = normalizeCache.get(input);
+  if (cached !== undefined) return cached;
+  const result = normalizeForSearchUncached(input);
+  if (normalizeCache.size >= NORMALIZE_CACHE_LIMIT) normalizeCache.clear();
+  normalizeCache.set(input, result);
+  return result;
 }
 
 export function searchCatalogItems(
@@ -608,10 +621,11 @@ export async function lookupCatalogRomaji(
     return { titleRomaji: byTitleAuthor.titleRomaji, authorRomaji: byTitleAuthor.authorRomaji };
   }
 
-  // 3. タイトルのみ一致（デモ作品など著者表記揺れ時）
-  const byTitle = memoryCatalog.find((item) => normalizeForSearch(item.title) === normTitle);
-  if (byTitle) {
-    return { titleRomaji: byTitle.titleRomaji, authorRomaji: byTitle.authorRomaji };
+  // 3. タイトルのみ一致（著者表記揺れ時）。同名の別作品を取り違えないよう、候補が1作品に絞れるときだけ使う
+  const byTitle = memoryCatalog.filter((item) => normalizeForSearch(item.title) === normTitle);
+  const distinctAuthors = new Set(byTitle.map((item) => normalizeForSearch(item.author)));
+  if (byTitle.length > 0 && distinctAuthors.size === 1) {
+    return { titleRomaji: byTitle[0].titleRomaji, authorRomaji: byTitle[0].authorRomaji };
   }
 
   return {};

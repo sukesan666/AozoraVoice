@@ -336,9 +336,18 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
           const chunk = targets.slice(offset, offset + chunkSize);
           offset += chunk.length;
           chunkSize = 60;
-          const analyzed = await window.aozoraApi.analyzeMorphemesBatch(chunk);
+          let analyzed: Record<string, MorphemeToken[]> | null = null;
+          try {
+            analyzed = await window.aozoraApi.analyzeMorphemesBatch(chunk);
+          } catch (err) {
+            // 1 かたまりが失敗しても、残りの行の解析は続ける
+            console.warn('形態素解析に失敗した行があります（続行します）', err);
+          }
           if (cancelled) break;
-          setMorphemeMap((prev) => ({ ...prev, ...analyzed }));
+          if (analyzed) {
+            const result = analyzed;
+            setMorphemeMap((prev) => ({ ...prev, ...result }));
+          }
           setMorphemeProgress({ done: Math.min(offset, targets.length), total: targets.length });
           if (offset < targets.length) {
             await yieldToBrowser();

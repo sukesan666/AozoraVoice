@@ -134,6 +134,13 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
           setLocalModel(res.models[0]);
         }
       }
+    } catch (err) {
+      setLocalCheckResult({
+        connected: false,
+        baseUrl: overrideUrl ?? localBaseUrl,
+        models: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setCheckingLocal(false);
     }
