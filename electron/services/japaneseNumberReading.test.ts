@@ -99,3 +99,18 @@ describe('japaneseNumberReading (数字＋単位の桁読み・音便・ロー�
     expect(fullWidth[0].romaji).toBe('hyakunijuusan');
   });
 });
+
+describe('助数詞の読みの追加確認', () => {
+  it('3泊・3発は半濁音、100分・1000分は「ぷん」になる', async () => {
+    const { numberWithCounterToKana } = await import('./japaneseNumberReading');
+    expect(numberWithCounterToKana('3', '泊')).toBe('さんぱく');
+    expect(numberWithCounterToKana('3', '発')).toBe('さんぱつ');
+    expect(numberWithCounterToKana('100', '分')).toBe('ひゃっぷん');
+    expect(numberWithCounterToKana('1000', '分')).toBe('せんぷん');
+  });
+  it('表に無い「constructor」などは助数詞として扱わない', async () => {
+    const { numberWithCounterToKana } = await import('./japaneseNumberReading');
+    expect(numberWithCounterToKana('3', 'constructor')).toBeNull();
+    expect(numberWithCounterToKana('3', 'toString')).toBeNull();
+  });
+});

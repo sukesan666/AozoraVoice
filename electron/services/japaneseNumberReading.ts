@@ -1,5 +1,5 @@
 import type { MorphemeToken } from '../../src/shared/types';
-import { COUNTER_RULES, type DigitOverride } from './japaneseCounterTable';
+import { getCounterRule, type DigitOverride } from './japaneseCounterTable';
 
 const DIGIT_KANA = ['ぜろ', 'いち', 'に', 'さん', 'よん', 'ご', 'ろく', 'なな', 'はち', 'きゅう'];
 const DECIMAL_DIGIT_KANA = [
@@ -208,7 +208,7 @@ export function numberToJapaneseKana(rawNum: string): string | null {
  * 算用数字 ＋ 助数詞（単位）を音便・特殊読み込みで日本語かなへ変換する
  */
 export function numberWithCounterToKana(rawNum: string, counter: string): string | null {
-  const rule = COUNTER_RULES[counter];
+  const rule = getCounterRule(counter);
   if (!rule) return null;
   if (!isArabicNumberToken(rawNum)) return null;
 
@@ -295,14 +295,14 @@ export function applyNumericReadingsToTokens(
 
         if (endIdx + 2 < tokens.length) {
           const twoUnit = tokens[endIdx + 1].surface + tokens[endIdx + 2].surface;
-          if (COUNTER_RULES[twoUnit]) {
+          if (getCounterRule(twoUnit)) {
             matchedCounterLen = 2;
             matchedCounterSurface = twoUnit;
           }
         }
         if (matchedCounterLen === 0 && endIdx + 1 < tokens.length) {
           const oneUnit = tokens[endIdx + 1].surface;
-          if (COUNTER_RULES[oneUnit]) {
+          if (getCounterRule(oneUnit)) {
             matchedCounterLen = 1;
             matchedCounterSurface = oneUnit;
           }

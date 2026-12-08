@@ -39,6 +39,7 @@ import { ScriptEditor } from './components/ScriptEditor';
 import { Sidebar } from './components/Sidebar';
 import { UnsavedConfirmModal } from './components/UnsavedConfirmModal';
 import { useI18n, type MessageKey } from './i18n';
+import { hasSpeakableText } from '@shared/speakable';
 
 type NoticePayload =
   | string
@@ -108,12 +109,32 @@ function loadVoiceSettings(): TtsVoiceSettings {
       typeof parsed.engine === 'string' && VALID_ENGINE_IDS.has(parsed.engine)
         ? (parsed.engine as TtsEngineId)
         : DEFAULT_VOICE_SETTINGS.engine;
-    return {
+    const merged: TtsVoiceSettings = {
       ...DEFAULT_VOICE_SETTINGS,
       ...parsed,
       engine,
       characterVoiceMap: {},
     };
+    // 数値の設定が壊れていた（null など）場合は既定値に戻す。
+    // そのままだと画面の表示処理でエラーになり、アプリが真っ白になるため。
+    const numericKeys = [
+      'speedScale',
+      'pitchScale',
+      'intonationScale',
+      'volumeScale',
+      'styleWeight',
+      'pauseSentenceMs',
+      'pauseParagraphMs',
+      'pauseChapterMs',
+    ] as const;
+    for (const key of numericKeys) {
+      const value = merged[key];
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        (merged as unknown as Record<string, unknown>)[key] = DEFAULT_VOICE_SETTINGS[key];
+      }
+    }
+    if (typeof merged.voiceId !== 'string') merged.voiceId = DEFAULT_VOICE_SETTINGS.voiceId;
+    return merged;
   } catch {
     return DEFAULT_VOICE_SETTINGS;
   }
@@ -828,7 +849,7 @@ export default function App() {
   }, []);
 
   const getOrSynthesizeAudioUrl = useCallback(
-    async (line: ScriptLine): Promise<string> => {
+    async (line: ScriptLine): Promise<string | null> => {
       const settings = voiceSettingsRef.current;
       const baseUrl = engineUrlsRef.current[settings.engine];
       const useTranslation = speechSourceRef.current === 'translation';
@@ -856,6 +877,9 @@ export default function App() {
             line.rubyHints,
             line.displayText,
           );
+
+      // 記号だけの行（「＊ ＊ ＊」「……」など）は合成せず、無音の行として扱う
+      if (!hasSpeakableText(textToSpeak)) return null;
 
       const cacheKey = [
         settings.engine,
@@ -932,6 +956,30 @@ export default function App() {
         setPlayingIndex(index);
         setBookmarkIndex(index);
         saveBookmarkForDoc(doc, index);
+
+        // 記号だけの行：音は鳴らさず、連続再生なら「間」をあけて次の行へ進む
+        if (audioUrl === null) {
+          if (!continuous || repeatSingleLineRef.current) {
+            setPlayingIndex(null);
+            if (continuous) stopPlayback();
+            return;
+          }
+          const settings = voiceSettingsRef.current;
+          const pauseMs =
+            line.type === 'chapter'
+              ? settings.pauseChapterMs
+              : line.isParagraphEnd
+                ? settings.pauseParagraphMs
+                : settings.pauseSentenceMs;
+          pendingNextIndexRef.current = index + 1;
+          pauseTimerRef.current = window.setTimeout(() => {
+            pauseTimerRef.current = null;
+            pendingNextIndexRef.current = null;
+            if (sessionId !== playSessionRef.current) return;
+            void playLineCore(index + 1, true, sessionId);
+          }, pauseMs);
+          return;
+        }
 
         if (continuous && !repeatSingleLineRef.current) {
           // 次の2行先までバックグラウンド先読みして文間の待ちを最小化
@@ -1061,6 +1109,9 @@ export default function App() {
   useEffect(() => {
     const onPlaybackKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // 作品一覧・書き出し・ヘルプなどの画面を開いている間は、矢印キーやスペースを再生操作に使わない
+      // （一覧のスクロールやボタン操作のつもりが、読み上げが始まってしまうのを防ぐ）
+      if (window.document.querySelector('[data-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&

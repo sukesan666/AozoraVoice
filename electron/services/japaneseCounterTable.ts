@@ -102,6 +102,11 @@ function tRowRule(base: string, extra?: Partial<CounterRule>): CounterRule {
   };
 }
 
+/** 助数詞のルールを取り出す（「constructor」などの名前がルール扱いされないよう、表に載っているものだけ） */
+export function getCounterRule(counter: string): CounterRule | undefined {
+  return Object.prototype.hasOwnProperty.call(COUNTER_RULES, counter) ? COUNTER_RULES[counter] : undefined;
+}
+
 export const COUNTER_RULES: Record<string, CounterRule> = {
   // === 特殊読みが多い定番助数詞 ===
   人: {
@@ -161,6 +166,9 @@ export const COUNTER_RULES: Record<string, CounterRule> = {
       6: { numReading: 'ろっ', unitReading: 'ぷん' },
       8: { numReading: 'はっ', unitReading: 'ぷん' },
       10: { numReading: 'じゅっ', unitReading: 'ぷん' },
+      100: { numReading: 'ひゃっ', unitReading: 'ぷん' },
+      1000: { unitReading: 'ぷん' },
+      10000: { unitReading: 'ぷん' },
     },
   },
   秒: {
@@ -192,8 +200,9 @@ export const COUNTER_RULES: Record<string, CounterRule> = {
   本: hRowRule('ほん', 'ぼん', 'ぽん'),
   匹: hRowRule('ひき', 'びき', 'ぴき'),
   杯: hRowRule('はい', 'ばい', 'ぱい'),
-  泊: hRowRule('はく', 'ばく', 'ぱく'),
-  発: hRowRule('はつ', 'ばつ', 'ぱつ'),
+  // 3泊（さんぱく）・3発（さんぱつ）は濁らず半濁音になる
+  泊: hRowRule('はく', 'ぱく', 'ぱく'),
+  発: hRowRule('はつ', 'ぱつ', 'ぱつ'),
   票: hRowRule('ひょう', 'びょう', 'ぴょう'),
   篇: hRowRule('へん', 'べん', 'ぺん'),
   編: hRowRule('へん', 'べん', 'ぺん'),

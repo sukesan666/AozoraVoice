@@ -18,6 +18,7 @@ import type {
   ScriptLine,
   SubtitleMode,
 } from '../../src/shared/types';
+import { hasSpeakableText } from '../../src/shared/speakable';
 import { buildCueContent } from './cueSheet';
 import { synthesizeSpeech, type TtsServiceAuth } from './ttsService';
 
@@ -395,10 +396,11 @@ export async function exportAudiobook(
 
   interface SynthesizedItem {
     line: ScriptLine;
-    wavPath: string;
+    /** 記号だけの行（「＊ ＊ ＊」など）は合成しないので null（無音の間だけ入れる） */
+    wavPath: string | null;
     durationMs: number;
     pauseAfterMs: number;
-    format: WavFormatInfo;
+    format: WavFormatInfo | null;
   }
 
   const synthesized: SynthesizedItem[] = new Array(doc.lines.length);
@@ -453,6 +455,35 @@ export async function exportAudiobook(
               line.rubyHints,
               line.displayText,
             );
+
+        const pauseAfterMsForLine =
+          i === doc.lines.length - 1
+            ? 500
+            : line.type === 'chapter'
+              ? voiceSettings.pauseChapterMs
+              : line.isParagraphEnd
+                ? voiceSettings.pauseParagraphMs
+                : voiceSettings.pauseSentenceMs;
+
+        // 記号だけの行は音声合成エンジンが空の音声やエラーを返すため、合成せず「間」だけにする
+        if (!hasSpeakableText(textToSpeak)) {
+          synthesized[i] = {
+            line,
+            wavPath: null,
+            durationMs: 0,
+            pauseAfterMs: pauseAfterMsForLine,
+            format: null,
+          };
+          completedCount++;
+          onProgress({
+            phase: 'synthesizing',
+            current: completedCount,
+            total: doc.lines.length,
+            cachedHits,
+            message: `${completedCount} / ${doc.lines.length} 行目（記号のみのため無音）`,
+          });
+          continue;
+        }
 
         const hash = computeCacheKey([
           voiceSettings.engine,
@@ -512,20 +543,12 @@ export async function exportAudiobook(
         }
 
         const wavFormat = parseWavHeader(wavBuf);
-        const pauseAfterMs =
-          i === doc.lines.length - 1
-            ? 500
-            : line.type === 'chapter'
-              ? voiceSettings.pauseChapterMs
-              : line.isParagraphEnd
-                ? voiceSettings.pauseParagraphMs
-                : voiceSettings.pauseSentenceMs;
 
         synthesized[i] = {
           line,
           wavPath: cachedWavPath,
           durationMs: wavFormat.durationMs,
-          pauseAfterMs,
+          pauseAfterMs: pauseAfterMsForLine,
           format: wavFormat,
         };
 
@@ -566,7 +589,10 @@ export async function exportAudiobook(
     }
 
     // 2. タイムライン計算（字幕 & チャプター用）＆無音WAV準備
-    const baseFormat = synthesized[0].format;
+    const baseFormat = synthesized.find((item) => item.format)?.format;
+    if (!baseFormat) {
+      throw new Error('読み上げられる文字を含む行がありません（記号だけの行は音声になりません）。');
+    }
     const silenceCache = new Map<number, string>();
     const getSilenceFile = async (ms: number): Promise<string | null> => {
       if (ms <= 0) return null;
@@ -595,12 +621,15 @@ export async function exportAudiobook(
       const startMs = cursorMs;
       const endMs = cursorMs + item.durationMs;
 
-      subtitleEntries.push({
-        index: item.line.index,
-        startMs,
-        endMs,
-        line: item.line,
-      });
+      // 無音の行（記号だけの行）は字幕に出さない
+      if (item.wavPath) {
+        subtitleEntries.push({
+          index: item.line.index,
+          startMs,
+          endMs,
+          line: item.line,
+        });
+      }
 
       // チャプター開始位置の記録
       if (item.line.type === 'chapter') {
@@ -623,8 +652,10 @@ export async function exportAudiobook(
         chapterConcatMap.set(chKey, { title: chTitle, entries: [] });
       }
 
-      concatEntries.push(`file '${escapeConcatPath(item.wavPath)}'`);
-      chapterConcatMap.get(chKey)!.entries.push(`file '${escapeConcatPath(item.wavPath)}'`);
+      if (item.wavPath) {
+        concatEntries.push(`file '${escapeConcatPath(item.wavPath)}'`);
+        chapterConcatMap.get(chKey)!.entries.push(`file '${escapeConcatPath(item.wavPath)}'`);
+      }
 
       const silencePath = await getSilenceFile(item.pauseAfterMs);
       if (silencePath) {
@@ -779,6 +810,8 @@ export async function exportAudiobook(
       await fs.mkdir(chaptersDir, { recursive: true });
       let chNum = 1;
       for (const [, chData] of chapterConcatMap) {
+        // 記号だけの行しかない章（音も間もない章）は、ファイルを作らない
+        if (chData.entries.length === 0) continue;
         const chListPath = path.join(tempDir, `chapter-${chNum}.txt`);
         await fs.writeFile(chListPath, `${chData.entries.join('\n')}\n`, 'utf-8');
         const chFileName = `${String(chNum).padStart(2, '0')}_${sanitizeFileName(chData.title)}.mp3`;
