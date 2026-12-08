@@ -91,6 +91,64 @@ describe('aozoraParser', () => {
     expect(applyPreparedDictionaryKeepingRuby('ごにんがきた', prepared)).toBe('五人がきた');
   });
 
+  it('本文と照らし合わせると、ルビの付いた箇所だけを保護し、同じ文字の別の箇所には辞書が効く', () => {
+    // ルビ「は」と同じ文字が別の場所にあっても、そこは保護されない
+    const parsed = parseAozoraInlineText('羽《は》が生えた。はなが咲く。');
+    const prepared = prepareDictionary([
+      { id: '1', surface: 'はな', reading: '花' },
+      { id: '2', surface: 'は', reading: 'ワ' },
+    ]);
+    expect(
+      applyPreparedDictionaryKeepingRuby(
+        parsed.readingText,
+        prepared,
+        parsed.rubyHints,
+        parsed.displayText,
+      ),
+    ).toBe('はが生えた。花が咲く。');
+  });
+
+  it('同じ漢字に別々のルビが付いていても、それぞれのルビの読みを守る', () => {
+    const parsed = parseAozoraInlineText('この方《かた》はあちらの方《ほう》へ行った。');
+    const prepared = prepareDictionary([
+      { id: '1', surface: 'かた', reading: 'カタ' },
+      { id: '2', surface: 'ほう', reading: 'ホウ' },
+    ]);
+    expect(
+      applyPreparedDictionaryKeepingRuby(
+        parsed.readingText,
+        prepared,
+        parsed.rubyHints,
+        parsed.displayText,
+      ),
+    ).toBe('このかたはあちらのほうへ行った。');
+  });
+
+  it('ルビのない2回目の同じ語は、ルビの読みにせず元のまま扱う', () => {
+    const parsed = parseAozoraInlineText('大人《うし》と大人が来た。');
+    const prepared = prepareDictionary([{ id: '1', surface: '大人', reading: 'おとな' }]);
+    expect(
+      applyPreparedDictionaryKeepingRuby(
+        parsed.readingText,
+        prepared,
+        parsed.rubyHints,
+        parsed.displayText,
+      ),
+    ).toBe('うしとおとなが来た。');
+  });
+
+  it('手で直した読みなど本文と合わない行は、ルビの読みを探して保護する', () => {
+    const prepared = prepareDictionary([{ id: '1', surface: 'うし', reading: '牛' }]);
+    expect(
+      applyPreparedDictionaryKeepingRuby(
+        'うしはいった。',
+        prepared,
+        [{ surface: '大人', reading: 'うし' }],
+        '大人は言った。',
+      ),
+    ).toBe('うしはいった。');
+  });
+
   it('章を指定すると、その章の行だけを残し、指定がなければ全行を返す', () => {
     const line = (chapterIndex: number, id: string) => ({
       id,

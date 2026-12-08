@@ -112,7 +112,8 @@ function parseAozoraZipBuffer(zipBuf: Buffer, sourceUrl: string): AozoraDocument
     throw new Error('ZIPファイル内にテキストファイル（.txt）が見つかりませんでした。');
   }
 
-  const text = iconv.decode(txtEntry.getData(), 'cp932');
+  // 青空文庫の公式 ZIP は Shift_JIS だが、自作の ZIP は UTF-8 のこともあるため自動で見分ける
+  const text = decodeJapaneseBuffer(txtEntry.getData(), false);
   return parseAozoraPlainText(text, {
     sourceUrl,
     sourceType: 'aozora-url',
@@ -144,8 +145,9 @@ export async function loadLocalAozoraFile(filePath: string): Promise<AozoraDocum
   }
 
   const text = decodeJapaneseBuffer(buf, false);
+  // 作品名は本文の冒頭（青空文庫の書式）を優先し、なければファイル名を使う
   return parseAozoraPlainText(text, {
-    title: baseName,
+    fallbackTitle: baseName,
     sourceUrl: filePath,
     sourceType: 'local-file',
   });

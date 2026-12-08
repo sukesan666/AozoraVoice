@@ -820,6 +820,7 @@ export default function App() {
             baseReading,
             prepareDictionary(dictionaryRef.current),
             line.rubyHints,
+            line.displayText,
           );
 
       const cacheKey = [

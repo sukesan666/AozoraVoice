@@ -2,8 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AudioCacheClearResult, AudioCacheStats } from '../../src/shared/types';
 
-/** 音声キャッシュは行ごとの WAV ファイルとして保存されている */
-const CACHE_FILE_PATTERN = /\.wav$/i;
+/** 音声キャッシュは行ごとの WAV ファイル。保存途中で止まったときの一時ファイル（.tmp）も対象にする */
+const CACHE_FILE_PATTERN = /\.(wav|tmp)$/i;
 
 /**
  * 音声キャッシュの件数と合計サイズを返す。フォルダがなければ 0 を返す。

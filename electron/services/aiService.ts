@@ -624,8 +624,11 @@ export async function runAutoCast(
       }
     }
 
+    // AI が今回渡した範囲の外の行番号を返した場合（番号の振り直しなど）は無視する
+    const chunkIndexSet = new Set(chunkLines.map((l) => l.index));
     for (const a of parsed.assignments ?? []) {
       if (typeof a.index !== 'number' || !a.character?.trim()) continue;
+      if (!chunkIndexSet.has(a.index)) continue;
       const line = doc.lines[a.index];
       if (!line || line.type !== 'dialogue') continue;
       const charName = a.character.trim();
@@ -775,8 +778,14 @@ export async function runTranslateDocument(
     try {
       const parsed = extractJsonFromText<TranslateChunkResponse>(raw);
       let added = 0;
+      // AI が今回渡した範囲の外の行番号を返した場合（番号の振り直しなど）は、別の行を上書きしないよう無視する
+      const chunkIndexSet = new Set(chunk.map((l) => l.index));
       for (const item of parsed.translations ?? []) {
-        if (typeof item.index === 'number' && item.text?.trim()) {
+        if (
+          typeof item.index === 'number' &&
+          chunkIndexSet.has(item.index) &&
+          item.text?.trim()
+        ) {
           translations[item.index] = item.text.trim();
           added++;
         }

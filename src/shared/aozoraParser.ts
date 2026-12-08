@@ -104,31 +104,85 @@ export function filterDocumentByChapters(
 }
 
 /**
+ * 漢字の本文（displayText）と読み上げ用テキスト（text）を先頭から照らし合わせ、
+ * 原文ルビから来た読みの範囲だけを正確に特定する。
+ * ルビの付いた語の位置では、読み上げ用テキストにそのルビの読みが入っているはずなので、
+ * 本文側の表記と読み上げ側の読みが両方一致したときだけ「ルビ由来」とみなす。
+ * 照らし合わせが途中で合わなくなった場合（手動で読みを直した行など）は null を返す。
+ */
+function locateRubyReadings(
+  text: string,
+  displayText: string,
+  rubyHints: RubyHint[],
+): Uint8Array | null {
+  const hints = rubyHints
+    .map((h) => ({ surface: h.surface.trim(), reading: h.reading.trim() }))
+    .filter((h) => h.surface.length > 0 && h.reading.length > 0)
+    .sort((a, b) => b.surface.length - a.surface.length);
+
+  const mask = new Uint8Array(text.length);
+  let i = 0; // 本文側の位置
+  let j = 0; // 読み上げ側の位置
+  while (i < displayText.length) {
+    const hint = hints.find(
+      (h) => displayText.startsWith(h.surface, i) && text.startsWith(h.reading, j),
+    );
+    if (hint) {
+      mask.fill(1, j, j + hint.reading.length);
+      i += hint.surface.length;
+      j += hint.reading.length;
+      continue;
+    }
+    if (j < text.length && displayText[i] === text[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    return null;
+  }
+  return j === text.length ? mask : null;
+}
+
+/**
+ * ルビの読みと同じ文字列を読み上げ用テキストから探して保護範囲にする（簡易判定）。
+ * 本文との照らし合わせができない行で使う。ルビの読みと同じ文字列が別の箇所にあると、そこも保護される。
+ */
+function locateRubyReadingsBySearch(text: string, rubyHints: RubyHint[]): Uint8Array {
+  const mask = new Uint8Array(text.length);
+  const readings = Array.from(
+    new Set(rubyHints.map((h) => h.reading.trim()).filter((r) => r.length > 0)),
+  );
+  for (const reading of readings) {
+    let from = 0;
+    for (;;) {
+      const idx = text.indexOf(reading, from);
+      if (idx === -1) break;
+      mask.fill(1, idx, idx + reading.length);
+      from = idx + reading.length;
+    }
+  }
+  return mask;
+}
+
+/**
  * 読み上げ用テキストに事前ソート済みの読み辞書を適用する。
  * ただし青空文庫の原文ルビ（rubyHints）の読みに当たる範囲は、辞書で上書きしない。
  * 優先順位: 原文ルビ（最優先） ＞ 読み辞書 ＞ 音声エンジンの推定
- * 注意: 原文ルビの読みと同じ文字列が本文の別の箇所にあった場合も、その箇所は保護される（簡易判定）。
+ * displayText（漢字の本文）を渡すと、本文と照らし合わせてルビの付いた箇所だけを正確に保護する。
+ * 照らし合わせができない行（手動で読みを直した行など）は、ルビの読みと同じ文字列を探して保護する。
  */
 export function applyPreparedDictionaryKeepingRuby(
   text: string,
   prepared: DictionaryEntry[],
   rubyHints?: RubyHint[],
+  displayText?: string,
 ): string {
   if (!prepared.length) return text;
 
-  const protectedMask = new Uint8Array(text.length);
-  const rubyReadings = Array.from(
-    new Set((rubyHints ?? []).map((h) => h.reading.trim()).filter((r) => r.length > 0)),
-  );
-  for (const reading of rubyReadings) {
-    let from = 0;
-    for (;;) {
-      const idx = text.indexOf(reading, from);
-      if (idx === -1) break;
-      protectedMask.fill(1, idx, idx + reading.length);
-      from = idx + reading.length;
-    }
-  }
+  const hints = rubyHints ?? [];
+  const protectedMask =
+    (displayText !== undefined && locateRubyReadings(text, displayText, hints)) ||
+    locateRubyReadingsBySearch(text, hints);
 
   // 先頭から順に走査し、各位置では最も長い（ソート順で先の）辞書語を採用する
   let out = '';
@@ -254,7 +308,14 @@ function splitIntoRawChunks(
  */
 export function parseAozoraPlainText(
   rawText: string,
-  meta?: { title?: string; author?: string; sourceUrl?: string; sourceType?: AozoraDocument['sourceType'] },
+  meta?: {
+    title?: string;
+    author?: string;
+    sourceUrl?: string;
+    sourceType?: AozoraDocument['sourceType'];
+    /** 本文の冒頭に作品名がないときだけ使う作品名（ローカルファイルのファイル名など） */
+    fallbackTitle?: string;
+  },
 ): AozoraDocument {
   const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rawLines = normalized.split('\n');
@@ -279,10 +340,9 @@ export function parseAozoraPlainText(
     if (!title && headerLines[0]) title = headerLines[0];
     if (!author && headerLines[1]) author = headerLines[1];
     bodyStart = separatorIndices[1] + 1;
-  } else {
-    // 区切り線がない場合でも、冒頭の非空行をメタ情報として参考にする（ローカルtxt向け）
-    if (!title) title = '無題のテキスト';
   }
+  // 冒頭から作品名が取れなかったときは、ファイル名など代わりの作品名を使う
+  if (!title) title = meta?.fallbackTitle || '無題のテキスト';
 
   // フッタ（底本：以降）を奥付情報として保持しつつ本文から除外
   let bodyEnd = rawLines.length;

@@ -1416,6 +1416,7 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
       baseReading,
       preparedDictionary,
       line.rubyHints,
+      line.displayText,
     );
     const effectiveTokens = applyRubyHintsAndDictionary(tokens, line.rubyHints, dictionary);
     const hasReadingDiff = effectiveReading !== line.displayText;

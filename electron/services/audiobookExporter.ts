@@ -46,6 +46,28 @@ export function cancelCurrentExport() {
 /**
  * WAVバイナリのヘッダを解析してフォーマットと正確な再生時間（ミリ秒）を取得する
  */
+/**
+ * キャッシュファイルを壊れない書き方で保存する。
+ * 一時ファイルに書き終えてから名前を付け替えるので、途中で止まっても中途半端な WAV が残らない。
+ */
+let cacheTmpCounter = 0;
+export async function writeCacheFileAtomic(targetPath: string, data: Buffer): Promise<void> {
+  cacheTmpCounter += 1;
+  const tmpPath = `${targetPath}.${process.pid}-${cacheTmpCounter}.tmp`;
+  await fs.writeFile(tmpPath, data);
+  try {
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    // 別の処理が同じ音声をすでに保存していれば、それを使う
+    try {
+      await fs.access(targetPath);
+    } catch {
+      throw err;
+    }
+  }
+}
+
 export function parseWavHeader(buf: Buffer): WavFormatInfo {
   if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
     throw new Error('有効なWAVファイルではありません。');
@@ -380,6 +402,7 @@ export async function exportAudiobook(
   }
 
   const synthesized: SynthesizedItem[] = new Array(doc.lines.length);
+  const inFlightSynthesis = new Map<string, Promise<Buffer>>();
   const preparedDictionary = prepareDictionary(dictionary);
   const concurrency =
     voiceSettings.engine === 'edge-tts' || voiceSettings.engine === 'openai-tts'
@@ -424,7 +447,12 @@ export async function exportAudiobook(
         // 原文ルビの読みは辞書で上書きしない（優先順位: 原文ルビ ＞ 読み辞書）
         const textToSpeak = useTranslation
           ? baseReading
-          : applyPreparedDictionaryKeepingRuby(baseReading, preparedDictionary, line.rubyHints);
+          : applyPreparedDictionaryKeepingRuby(
+              baseReading,
+              preparedDictionary,
+              line.rubyHints,
+              line.displayText,
+            );
 
         const hash = computeCacheKey([
           voiceSettings.engine,
@@ -443,27 +471,40 @@ export async function exportAudiobook(
         let hit = false;
         try {
           wavBuf = await fs.readFile(cachedWavPath);
+          // 壊れたキャッシュは使わずに作り直す（下の catch で合成して上書きする）
+          parseWavHeader(wavBuf);
           hit = true;
           cachedHits++;
         } catch {
           if (activeExportCancelled || firstError) return;
           try {
-            const res = await synthesizeSpeech(
-              {
-                engine: voiceSettings.engine,
-                baseUrl: req.engineBaseUrl,
-                text: textToSpeak,
-                voiceId,
-                speedScale: voiceSettings.speedScale,
-                pitchScale: voiceSettings.pitchScale,
-                intonationScale: voiceSettings.intonationScale,
-                volumeScale: voiceSettings.volumeScale,
-                styleWeight: voiceSettings.styleWeight,
-              },
-              auth,
-            );
-            wavBuf = Buffer.from(res.audioBase64, 'base64');
-            await fs.writeFile(cachedWavPath, wavBuf);
+            // 同じ内容の行（「はい」など）を同時に合成・保存しないよう、1回の合成を共有する
+            let pending = inFlightSynthesis.get(hash);
+            if (!pending) {
+              pending = (async () => {
+                const res = await synthesizeSpeech(
+                  {
+                    engine: voiceSettings.engine,
+                    baseUrl: req.engineBaseUrl,
+                    text: textToSpeak,
+                    voiceId,
+                    speedScale: voiceSettings.speedScale,
+                    pitchScale: voiceSettings.pitchScale,
+                    intonationScale: voiceSettings.intonationScale,
+                    volumeScale: voiceSettings.volumeScale,
+                    styleWeight: voiceSettings.styleWeight,
+                  },
+                  auth,
+                );
+                const buf = Buffer.from(res.audioBase64, 'base64');
+                // 壊れた音声を残さないよう、確認してから一時ファイル経由で保存する
+                parseWavHeader(buf);
+                await writeCacheFileAtomic(cachedWavPath, buf);
+                return buf;
+              })();
+              inFlightSynthesis.set(hash, pending);
+            }
+            wavBuf = await pending;
           } catch (err) {
             if (!firstError) firstError = err;
             return;
@@ -614,13 +655,15 @@ export async function exportAudiobook(
     await fs.writeFile(concatListPath, `${concatEntries.join('\n')}\n`, 'utf-8');
 
     const mainOutputPath = path.join(req.outputDir, `${safeBaseName}.${req.format}`);
-    // loudnorm は出力を 192kHz にしてしまうため、サンプリング周波数を明示する。
+    // サンプリング周波数を必ず指定する。
+    // - loudnorm は指定しないと出力を 192kHz にしてしまう
+    // - 元の音声が 24kHz のままだと、MP3 は 192kbps を出せず 160kbps に下がる
     // FLAC / WAV は元の音声と同じ周波数（容量を増やさない）、MP3 / M4B は 48kHz にそろえる。
-    const loudnormSampleRate =
+    const loudnormArgs = req.normalizeLoudness ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'] : [];
+    const lossySampleRateArgs = ['-ar', '48000'];
+    const outputSampleRate =
       req.format === 'flac' || req.format === 'wav' ? baseFormat.sampleRate : 48000;
-    const audioFilterArgs = req.normalizeLoudness
-      ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-ar', String(loudnormSampleRate)]
-      : [];
+    const audioFilterArgs = [...loudnormArgs, '-ar', String(outputSampleRate)];
 
     if (req.format === 'm4b') {
       const metaPath = path.join(tempDir, 'ffmetadata.txt');
@@ -729,7 +772,9 @@ export async function exportAudiobook(
     audioFiles.push(mainOutputPath);
 
     // 章ごとの分割書き出し（任意オプション）
-    if (req.splitByChapter && chapterConcatMap.size > 1) {
+    // FLAC / WAV は .cue で章を伝えるため、分割 MP3 は作らない
+    const canSplitByChapter = req.format === 'mp3' || req.format === 'm4b';
+    if (req.splitByChapter && canSplitByChapter && chapterConcatMap.size > 1) {
       const chaptersDir = path.join(req.outputDir, `${safeBaseName}_chapters`);
       await fs.mkdir(chaptersDir, { recursive: true });
       let chNum = 1;
@@ -746,7 +791,8 @@ export async function exportAudiobook(
           '0',
           '-i',
           chListPath,
-          ...audioFilterArgs,
+          ...loudnormArgs,
+          ...lossySampleRateArgs,
           '-metadata',
           `title=${chData.title}`,
           '-metadata',

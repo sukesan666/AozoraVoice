@@ -109,6 +109,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // 書き出さない章（除外された章の index を保持する。初期値は全章を書き出す）
   const [excludedChapters, setExcludedChapters] = useState<Set<number>>(() => new Set());
   const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
+  // 章ごとの分割は MP3 / M4B のときだけ（FLAC / WAV は .cue で章を伝える）
+  const canSplitByChapter = format === 'mp3' || format === 'm4b';
+
+  // 別の作品に切り替えたら、章の選択を「すべて書き出す」に戻す
+  useEffect(() => {
+    setExcludedChapters(new Set());
+  }, [document.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -210,7 +217,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         format,
         chapterIndices: allChaptersSelected ? undefined : selectedChapterIndices,
         speechSource,
-        splitByChapter,
+        splitByChapter: splitByChapter && canSplitByChapter,
         normalizeLoudness,
         exportSrt,
         srtIncludeSpeaker,
@@ -575,10 +582,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   disabled={
                     exporting ||
                     document.chapters.length < 2 ||
-                    format === 'flac' ||
-                    format === 'wav'
+                    !canSplitByChapter
                   }
-                  checked={splitByChapter}
+                  checked={splitByChapter && canSplitByChapter}
                   onChange={(e) => setSplitByChapter(e.target.checked)}
                   className="accent-emerald-500"
                 />
