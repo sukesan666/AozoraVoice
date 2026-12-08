@@ -144,7 +144,10 @@ function saveUiPrefs(patch: Partial<UiPrefs>) {
   try {
     const current = loadUiPrefs();
     const next: UiPrefs = { ...current, ...patch };
-    fs.writeFileSync(getUiPrefsPath(), JSON.stringify(next, null, 2), 'utf8');
+    const target = getUiPrefsPath();
+    const tmp = `${target}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
   } catch {
     // 保存失敗は無視
   }
@@ -264,6 +267,21 @@ function createWindow() {
       boundsSaveTimer = null;
     }
     persistWindowBounds();
+  });
+
+  // ファイルをウィンドウに落としたときなどに、アプリの画面がそのファイルに置き換わって
+  // 作業中の内容が消えないよう、アプリ以外のページへの移動を止める
+  const appOrigin = isDev ? 'http://localhost:5173' : null;
+  const isAppUrl = (url: string) =>
+    appOrigin ? url.startsWith(appOrigin) : url.startsWith('file://') && url.includes('/dist/index.html');
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault();
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
   });
 
   if (isDev) {
@@ -553,6 +571,13 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('app:openFolder', async (_event, folderPath: string) => {
+    // フォルダ以外（実行ファイルなど）を開いてしまわないよう確認する
+    try {
+      const stat = await fs.promises.stat(folderPath);
+      if (!stat.isDirectory()) return;
+    } catch {
+      return;
+    }
     await shell.openPath(folderPath);
   });
 
@@ -987,6 +1012,11 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  // 書き出し・AI処理・ダウンロードの途中で終了しても、裏で処理が残り続けないよう止める
+  cancelCurrentExport();
+  cancelActiveAiTask();
+  cancelSudachiDownload();
+  cancelExtraMorphemeInstall();
   shutdownSudachi();
   shutdownExtraMorphemeEngines();
 });

@@ -15,6 +15,15 @@ import {
 let tokenizerPromise: Promise<Tokenizer<IpadicFeatures>> | null = null;
 const analysisCache = new Map<string, MorphemeToken[]>();
 let preferredMorphemeEngine: MorphemeEnginePreference = 'sudachi';
+// エンジン切り替えや辞書導入のたびに増える番号。
+// 切り替え前に始まった解析の結果を、切り替え後のキャッシュに混ぜないために使う。
+let cacheGeneration = 0;
+
+function cacheSet(generation: number, text: string, tokens: MorphemeToken[]) {
+  if (generation !== cacheGeneration) return;
+  if (analysisCache.size > 10000) analysisCache.clear();
+  analysisCache.set(text, tokens);
+}
 
 export function getPreferredMorphemeEngine(): MorphemeEnginePreference {
   return preferredMorphemeEngine;
@@ -24,11 +33,13 @@ export function setPreferredMorphemeEngine(engine: MorphemeEnginePreference) {
   if (preferredMorphemeEngine !== engine) {
     preferredMorphemeEngine = engine;
     analysisCache.clear();
+    cacheGeneration++;
   }
 }
 
 export function clearMorphemeCache() {
   analysisCache.clear();
+  cacheGeneration++;
 }
 
 const KANJI_REGEX = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇]/;
@@ -327,16 +338,14 @@ export function genericTokensToMorphemes(rawTokens: GenericRawToken[]): Morpheme
 export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
   const cached = analysisCache.get(text);
   if (cached) return cached;
+  const generation = cacheGeneration;
 
   // 1. 常駐 Sudachi プロセス
   if (preferredMorphemeEngine === 'sudachi') {
     const sudachiRaw = await analyzeWithSudachi(text);
     if (sudachiRaw && sudachiRaw.length > 0) {
       const tokens = sudachiTokensToMorphemes(sudachiRaw);
-      if (analysisCache.size > 10000) {
-        analysisCache.clear();
-      }
-      analysisCache.set(text, tokens);
+      cacheSet(generation, text, tokens);
       return tokens;
     }
   } else if (
@@ -347,10 +356,7 @@ export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
     const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, [text]);
     if (extraBatch && extraBatch[0] && extraBatch[0].length > 0) {
       const tokens = genericTokensToMorphemes(extraBatch[0]);
-      if (analysisCache.size > 10000) {
-        analysisCache.clear();
-      }
-      analysisCache.set(text, tokens);
+      cacheSet(generation, text, tokens);
       return tokens;
     }
   }
@@ -358,12 +364,8 @@ export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
   // 2. フォールバック: 内蔵 kuromoji
   const tokenizer = await getTokenizer();
   const mergedTokens = kuromojiTokensToMorphemes(tokenizer.tokenize(text));
-
   // メモリ肥大防止（最大10000文キャッシュ）
-  if (analysisCache.size > 10000) {
-    analysisCache.clear();
-  }
-  analysisCache.set(text, mergedTokens);
+  cacheSet(generation, text, mergedTokens);
   return mergedTokens;
 }
 
@@ -386,21 +388,21 @@ export async function analyzeMorphemesBatch(
   if (uncached.length === 0) {
     return result;
   }
+  const generation = cacheGeneration;
 
   // 選択中の常駐エンジン（Sudachi / Vibrato / Lindera / Juman++ / GiNZA）で一括解析
   if (preferredMorphemeEngine === 'sudachi') {
     const sudachiBatch = await analyzeBatchWithSudachi(uncached);
     if (sudachiBatch && sudachiBatch.length === uncached.length) {
-      if (analysisCache.size + uncached.length > 10000) {
-        analysisCache.clear();
-      }
       for (let i = 0; i < uncached.length; i++) {
         const text = uncached[i];
-        const tokens = sudachiTokensToMorphemes(sudachiBatch[i] ?? []);
-        analysisCache.set(text, tokens);
+        const raw = sudachiBatch[i] ?? [];
+        // 空の結果になった行は、あとで内蔵 kuromoji で補う
+        if (raw.length === 0) continue;
+        const tokens = sudachiTokensToMorphemes(raw);
+        cacheSet(generation, text, tokens);
         result[text] = tokens;
       }
-      return result;
     }
   } else if (
     preferredMorphemeEngine === 'vibrato' ||
@@ -409,31 +411,31 @@ export async function analyzeMorphemesBatch(
   ) {
     const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, uncached);
     if (extraBatch && extraBatch.length === uncached.length) {
-      if (analysisCache.size + uncached.length > 10000) {
-        analysisCache.clear();
-      }
       for (let i = 0; i < uncached.length; i++) {
         const text = uncached[i];
-        const tokens = genericTokensToMorphemes(extraBatch[i] ?? []);
-        analysisCache.set(text, tokens);
+        const raw = extraBatch[i] ?? [];
+        // 空の結果になった行は、あとで内蔵 kuromoji で補う
+        if (raw.length === 0) continue;
+        const tokens = genericTokensToMorphemes(raw);
+        cacheSet(generation, text, tokens);
         result[text] = tokens;
       }
-      return result;
     }
   }
 
+  // 選択中のエンジンで1行も解析できなかったときは全行、一部だけ空だったときはその行だけを kuromoji で解析する
+  const kuromojiTargets = uncached.filter((t) => !Object.prototype.hasOwnProperty.call(result, t));
+
   // Sudachi 未導入・失敗時は内蔵 kuromoji へフォールバック
   // メインプロセスのイベントループ（ウィンドウ描画・IPC応答）をブロックしないよう10行ごとに譲る
+  if (kuromojiTargets.length === 0) return result;
   const tokenizer = await getTokenizer();
-  if (analysisCache.size + uncached.length > 10000) {
-    analysisCache.clear();
-  }
-  for (let i = 0; i < uncached.length; i++) {
-    const text = uncached[i];
+  for (let i = 0; i < kuromojiTargets.length; i++) {
+    const text = kuromojiTargets[i];
     const tokens = kuromojiTokensToMorphemes(tokenizer.tokenize(text));
-    analysisCache.set(text, tokens);
+    cacheSet(generation, text, tokens);
     result[text] = tokens;
-    if ((i + 1) % 10 === 0 && i + 1 < uncached.length) {
+    if ((i + 1) % 10 === 0 && i + 1 < kuromojiTargets.length) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
