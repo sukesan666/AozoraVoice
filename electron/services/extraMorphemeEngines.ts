@@ -266,6 +266,8 @@ class ResidentLineProcessManager {
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+    // 書き込み中にプロセスが終了したときのエラーは、終了通知の側で扱う（ここでは握りつぶすだけ）
+    child.stdin.on('error', () => {});
 
     // 時間切れなどで止めた古いプロセスからの出力・終了通知は無視する
     // （新しいプロセスで処理中の要求を巻き込んで失敗させたり、結果が混ざったりしないように）
@@ -370,7 +372,11 @@ class ResidentLineProcessManager {
   private pump() {
     if (this.active || this.queue.length === 0) return;
     if (!this.ensureProcess() || !this.proc) {
-      this.queue.shift()?.reject(new Error('Failed to start process.'));
+      // 起動できないときは、待っている要求をすべてエラーで返す（取り残さない）
+      const err = new Error('Failed to start process.');
+      while (this.queue.length > 0) {
+        this.queue.shift()?.reject(err);
+      }
       return;
     }
     if (!this.ready) {
@@ -385,7 +391,12 @@ class ResidentLineProcessManager {
               // 無視
             }
             this.proc = null;
-            this.handleFailure(new Error('Engine startup timed out.'));
+            // 起動に失敗したことを数え、待っていた要求をエラーで返す。
+            // そうしないと、要求が返事を待ったまま起動のやり直しを延々と繰り返してしまう。
+            this.consecutiveCrashes += 1;
+            const err = new Error('Engine startup timed out.');
+            this.queue.shift()?.reject(err);
+            this.handleFailure(err);
           }
         }, 60000);
       }

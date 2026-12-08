@@ -105,6 +105,8 @@ function transcodeMp3ToWav(mp3Buf: Buffer, speedScale: number): Promise<Buffer> 
       }
     });
 
+    // FFmpeg が先に終了しても、書き込みエラーでアプリが落ちないようにする（結果は close で判定）
+    child.stdin.on('error', () => {});
     child.stdin.write(mp3Buf);
     child.stdin.end();
   });

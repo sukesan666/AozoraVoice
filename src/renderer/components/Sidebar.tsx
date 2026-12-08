@@ -84,7 +84,7 @@ interface SidebarProps {
   installingAivisModel: boolean;
   onOpenExternalUrl: (url: string) => void;
   aiSettings: AiSettingsPublic;
-  onSaveAiSettings: (req: SaveAiSettingsRequest) => Promise<void>;
+  onSaveAiSettings: (req: SaveAiSettingsRequest) => Promise<boolean>;
   characters: CastCharacter[];
   onAssignCharacterVoice: (characterName: string, voiceId: string) => void;
   onAutoAssignVoices: () => void;

@@ -127,6 +127,8 @@ function transcodeMp3BufferToWav(mp3Buf: Buffer): Promise<Buffer> {
       }
     });
 
+    // FFmpeg が先に終了しても、書き込みエラーでアプリが落ちないようにする（結果は close で判定）
+    child.stdin.on('error', () => {});
     child.stdin.write(mp3Buf);
     child.stdin.end();
   });

@@ -171,6 +171,8 @@ export class SudachiProcessManager {
     this.stderrTail = '';
 
     child.stdout.setEncoding('utf8');
+    // 書き込み中にプロセスが終了したときのエラーは、終了通知の側で扱う
+    child.stdin.on('error', () => {});
     child.stderr.setEncoding('utf8');
 
     // 時間切れなどで止めた古いプロセスからの出力・終了通知は無視する

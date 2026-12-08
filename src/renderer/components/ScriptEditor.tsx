@@ -254,7 +254,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   const activeFindLineIndex =
     findOpen && matchedLineIndices.length > 0 ? matchedLineIndices[findCursor] : null;
 
-  // 検索クエリ変更時にカーソルをリセットして最初のヒットへスクロール
+  // 検索語を変えたときだけ、カーソルを先頭に戻して最初のヒットへスクロールする。
+  // （本文の編集や翻訳の進行で一致行が計算し直されるたびに、先頭へ飛び戻らないようにするため）
   useEffect(() => {
     setFindCursor(0);
     if (matchedLineIndices.length > 0) {
@@ -264,7 +265,15 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
         inline: 'center',
       });
     }
-  }, [matchedLineIndices]);
+    // 検索語（findQuery）が変わったときだけ動かす
+  }, [findQuery]);
+
+  // 一致行が減ったときは、カーソルが範囲外を指さないようにそろえる
+  useEffect(() => {
+    if (findCursor > 0 && findCursor >= matchedLineIndices.length) {
+      setFindCursor(Math.max(0, matchedLineIndices.length - 1));
+    }
+  }, [findCursor, matchedLineIndices.length]);
 
   const jumpToFindMatch = (delta: number) => {
     if (matchedLineIndices.length === 0) return;

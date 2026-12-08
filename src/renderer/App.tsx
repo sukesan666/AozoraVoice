@@ -1161,7 +1161,7 @@ export default function App() {
   }, [handlePlaySingleLine, handleStartContinuous, handleTogglePause]);
 
   // Phase 3 & 4 ハンドラ
-  const handleSaveAiSettings = async (req: SaveAiSettingsRequest) => {
+  const handleSaveAiSettings = async (req: SaveAiSettingsRequest): Promise<boolean> => {
     setErrorMessage(null);
     try {
       const updated = await window.aozoraApi.saveAiSettings(req);
@@ -1170,8 +1170,10 @@ export default function App() {
       if (voiceSettingsRef.current.engine === 'openai-tts') {
         await refreshEngine('openai-tts', engineUrlsRef.current['openai-tts']);
       }
+      return true;
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : { key: 'notice.saveFailed' });
+      return false;
     }
   };
 

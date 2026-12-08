@@ -31,7 +31,8 @@ import { useI18n } from '../i18n';
 
 interface AiCastPanelProps {
   aiSettings: AiSettingsPublic;
-  onSaveAiSettings: (req: SaveAiSettingsRequest) => Promise<void>;
+  /** 保存できたら true を返す */
+  onSaveAiSettings: (req: SaveAiSettingsRequest) => Promise<boolean>;
   characters: CastCharacter[];
   characterVoiceMap: Record<string, string>;
   voices: TtsVoiceOption[];
@@ -150,7 +151,7 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
     e.preventDefault();
     setSavingKeys(true);
     try {
-      await onSaveAiSettings({
+      const saved = await onSaveAiSettings({
         llmProvider,
         translationProvider,
         geminiModel,
@@ -162,6 +163,8 @@ export const AiCastPanel: React.FC<AiCastPanelProps> = ({
         deeplApiKey: deeplKeyInput ? deeplKeyInput : undefined,
         localApiKey: localKeyInput ? localKeyInput : undefined,
       });
+      // 保存に失敗したときは、入力したキーを消さずに残す（打ち直さなくて済むように）
+      if (!saved) return;
       setGeminiKeyInput('');
       setOpenaiKeyInput('');
       setDeeplKeyInput('');
