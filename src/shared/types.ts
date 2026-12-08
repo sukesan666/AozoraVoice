@@ -327,8 +327,19 @@ export interface AozoraBrowseWorksResult {
 // Phase 2: オーディオブック＆字幕（.srt）書き出し型定義
 // ============================================================
 
-export type AudiobookFormat = 'mp3' | 'm4b';
+/** mp3 / m4b は章情報あり。flac / wav は章情報を埋め込めないため、代わりに .cue ファイルを出力する */
+export type AudiobookFormat = 'mp3' | 'm4b' | 'flac' | 'wav';
 export type SubtitleMode = 'original' | 'translation' | 'bilingual';
+
+export interface AudioCacheStats {
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface AudioCacheClearResult {
+  removedFiles: number;
+  freedBytes: number;
+}
 
 export interface ExportAudiobookRequest {
   document: AozoraDocument;
@@ -338,6 +349,8 @@ export interface ExportAudiobookRequest {
   dictionary: DictionaryEntry[];
   outputDir: string;
   format: AudiobookFormat;
+  /** 書き出す章の index（省略時は全章）。導入部分は chapterIndex 0 */
+  chapterIndices?: number[];
   splitByChapter: boolean;
   normalizeLoudness: boolean;
   /** 読み上げに使用するテキスト: 'original' (日本語) または 'translation' (多言語) */
@@ -520,6 +533,8 @@ export interface AozoraApi {
   exportBook: (req: ExportBookRequest) => Promise<ExportBookResult>;
   cancelExportAudiobook: () => Promise<void>;
   onExportProgress: (listener: (event: ExportProgressEvent) => void) => () => void;
+  getAudioCacheStats: () => Promise<AudioCacheStats>;
+  clearAudioCache: () => Promise<AudioCacheClearResult>;
   openFolderInExplorer: (folderPath: string) => Promise<void>;
   openExternalUrl: (url: string) => Promise<void>;
   listLibraryBooks: () => Promise<LibraryBookSummary[]>;

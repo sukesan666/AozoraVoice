@@ -1,0 +1,179 @@
+import path from 'node:path';
+import AdmZip from 'adm-zip';
+import * as cheerio from 'cheerio';
+import { parseAozoraXhtml } from '../../src/shared/aozoraParser';
+import type { AozoraDocument } from '../../src/shared/types';
+
+/** 本文の暗号化ではなく、フォントの難読化にだけ使われる方式（読み込みは妨げない） */
+const FONT_OBFUSCATION_ALGORITHMS = new Set([
+  'http://www.idpf.org/2008/embedding',
+  'http://ns.adobe.com/pdf/enc#RC',
+]);
+
+const DRM_ERROR_MESSAGE = '著作権保護（DRM）がかかった EPUB は読み込めません。';
+
+interface ManifestItem {
+  href: string;
+  mediaType: string;
+  properties: string;
+}
+
+function readText(zip: AdmZip, entryPath: string): string | null {
+  const entry = zip.getEntry(entryPath);
+  return entry ? entry.getData().toString('utf-8') : null;
+}
+
+/** 名前空間の接頭辞（dc:title など）を除いた要素名を返す */
+function nameOf(el: unknown): string {
+  const name = (el as { name?: string }).name ?? '';
+  return name.split(':').pop() ?? '';
+}
+
+function attribsOf(el: unknown): Record<string, string> {
+  return (el as { attribs?: Record<string, string> }).attribs ?? {};
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** 目次ファイルからの相対パスを、ZIP 内のパスに変換する */
+function resolveInZip(baseDir: string, href: string): string {
+  let decoded = href.split('#')[0];
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // 不正なエスケープはそのまま使う
+  }
+  const joined = baseDir ? path.posix.join(baseDir, decoded) : decoded;
+  return path.posix.normalize(joined);
+}
+
+/**
+ * DRM（著作権保護）の有無を確認する。保護されている場合は例外を投げる。
+ * 保護の解除は行わない。
+ */
+function assertNoDrm(zip: AdmZip): void {
+  if (zip.getEntry('META-INF/rights.xml') || zip.getEntry('META-INF/license.lcpl')) {
+    throw new Error(DRM_ERROR_MESSAGE);
+  }
+
+  const encXml = readText(zip, 'META-INF/encryption.xml');
+  if (!encXml) return;
+
+  const encryptedCount = (encXml.match(/<(?:[\w-]+:)?EncryptedData\b/g) ?? []).length;
+  const algorithms = [
+    ...encXml.matchAll(/<(?:[\w-]+:)?EncryptionMethod\b[^>]*\bAlgorithm="([^"]+)"/g),
+  ].map((m) => m[1]);
+
+  const hasUnknownEncryption = algorithms.some((a) => !FONT_OBFUSCATION_ALGORITHMS.has(a));
+  const hasUncountedEncryption = encryptedCount > algorithms.length;
+  if (hasUnknownEncryption || hasUncountedEncryption) {
+    throw new Error(DRM_ERROR_MESSAGE);
+  }
+}
+
+/**
+ * EPUB（ZIP の中に XHTML が入った電子書籍）を読み込んで AozoraDocument を生成する。
+ * 読書順は OPF の spine に従い、見出し（h1〜h6）は章として扱う。
+ */
+export function parseEpubBuffer(buf: Buffer, sourceUrl?: string): AozoraDocument {
+  let zip: AdmZip;
+  try {
+    zip = new AdmZip(buf);
+  } catch {
+    throw new Error('EPUB（ZIP）として開けませんでした。');
+  }
+
+  assertNoDrm(zip);
+
+  const containerXml = readText(zip, 'META-INF/container.xml');
+  const opfPath = containerXml?.match(/full-path="([^"]+)"/)?.[1];
+  if (!opfPath) {
+    throw new Error('EPUB の構成ファイル（container.xml）が見つかりませんでした。');
+  }
+
+  const opfXml = readText(zip, opfPath);
+  if (!opfXml) {
+    throw new Error('EPUB の目次データ（OPF）が見つかりませんでした。');
+  }
+  const opfDir = path.posix.dirname(opfPath) === '.' ? '' : path.posix.dirname(opfPath);
+
+  const $opf = cheerio.load(opfXml, { xmlMode: true });
+  const elements = $opf('*').toArray();
+
+  const titleEl = elements.find((el) => nameOf(el) === 'title');
+  const creatorEl = elements.find((el) => nameOf(el) === 'creator');
+  const title = titleEl ? $opf(titleEl).text().trim() : '';
+  const author = creatorEl ? $opf(creatorEl).text().trim() : '';
+
+  const manifest = new Map<string, ManifestItem>();
+  for (const el of elements) {
+    if (nameOf(el) !== 'item') continue;
+    const attribs = attribsOf(el);
+    if (!attribs.id) continue;
+    manifest.set(attribs.id, {
+      href: attribs.href ?? '',
+      mediaType: attribs['media-type'] ?? '',
+      properties: attribs.properties ?? '',
+    });
+  }
+
+  // 読書順（spine）。linear="no" は補助ページなので除外する
+  const spineIds = elements
+    .filter((el) => nameOf(el) === 'itemref' && attribsOf(el).linear !== 'no')
+    .map((el) => attribsOf(el).idref)
+    .filter((id): id is string => Boolean(id));
+
+  const sections: string[] = [];
+  for (const idref of spineIds) {
+    const item = manifest.get(idref);
+    if (!item) continue;
+    if (item.properties.split(/\s+/).includes('nav')) continue;
+    if (!/x?html/i.test(item.mediaType)) continue;
+
+    const content = readText(zip, resolveInZip(opfDir, item.href));
+    if (!content) continue;
+
+    const $c = cheerio.load(content);
+    $c('script, style, title').remove();
+    // 見出しはすべて h3 にそろえる（parseAozoraXhtml が h3 を章見出しとして扱うため）
+    $c('h1, h2, h3, h4, h5, h6').each((_, el) => {
+      const inner = $c(el).html() ?? '';
+      $c(el).replaceWith(`<h3>${inner}</h3>`);
+    });
+
+    const body = $c('body').html();
+    if (body && body.trim()) {
+      sections.push(body);
+    }
+  }
+
+  if (sections.length === 0) {
+    throw new Error('EPUB に本文が見つかりませんでした。');
+  }
+
+  // 青空文庫 XHTML と同じ構造に組み直して、既存のパーサで処理する
+  const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8" /><title>${escapeHtml(title)}</title></head>
+<body>
+<h1 class="title">${escapeHtml(title)}</h1>
+<h2 class="author">${escapeHtml(author)}</h2>
+<div class="main_text">
+${sections.join('\n')}
+</div>
+</body>
+</html>`;
+
+  const doc = parseAozoraXhtml(html, { sourceUrl, sourceType: 'local-file' });
+  return {
+    ...doc,
+    title: title || doc.title,
+    author: author || doc.author,
+  };
+}

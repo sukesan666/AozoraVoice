@@ -91,6 +91,69 @@ export function applyPreparedDictionary(text: string, prepared: DictionaryEntry[
 }
 
 /**
+ * 指定した章の行だけを残した文書を返す（書き出し対象の絞り込み用）。
+ * chapterIndices が省略された場合は、そのまま返す。
+ */
+export function filterDocumentByChapters(
+  doc: AozoraDocument,
+  chapterIndices?: number[],
+): AozoraDocument {
+  if (!chapterIndices) return doc;
+  const selected = new Set(chapterIndices);
+  return { ...doc, lines: doc.lines.filter((line) => selected.has(line.chapterIndex)) };
+}
+
+/**
+ * 読み上げ用テキストに事前ソート済みの読み辞書を適用する。
+ * ただし青空文庫の原文ルビ（rubyHints）の読みに当たる範囲は、辞書で上書きしない。
+ * 優先順位: 原文ルビ（最優先） ＞ 読み辞書 ＞ 音声エンジンの推定
+ * 注意: 原文ルビの読みと同じ文字列が本文の別の箇所にあった場合も、その箇所は保護される（簡易判定）。
+ */
+export function applyPreparedDictionaryKeepingRuby(
+  text: string,
+  prepared: DictionaryEntry[],
+  rubyHints?: RubyHint[],
+): string {
+  if (!prepared.length) return text;
+
+  const protectedMask = new Uint8Array(text.length);
+  const rubyReadings = Array.from(
+    new Set((rubyHints ?? []).map((h) => h.reading.trim()).filter((r) => r.length > 0)),
+  );
+  for (const reading of rubyReadings) {
+    let from = 0;
+    for (;;) {
+      const idx = text.indexOf(reading, from);
+      if (idx === -1) break;
+      protectedMask.fill(1, idx, idx + reading.length);
+      from = idx + reading.length;
+    }
+  }
+
+  // 先頭から順に走査し、各位置では最も長い（ソート順で先の）辞書語を採用する
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    let matched = false;
+    for (const entry of prepared) {
+      const len = entry.surface.length;
+      if (len === 0 || i + len > text.length) continue;
+      if (!text.startsWith(entry.surface, i)) continue;
+      if (protectedMask.subarray(i, i + len).some((v) => v === 1)) continue;
+      out += entry.reading;
+      i += len;
+      matched = true;
+      break;
+    }
+    if (!matched) {
+      out += text[i];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
  * 読み辞書を適用する（長い表記を優先して置換）
  */
 export function applyDictionary(text: string, entries: DictionaryEntry[]): string {

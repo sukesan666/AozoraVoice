@@ -57,7 +57,7 @@ describe('applyDictionaryToMorphemes', () => {
     });
   });
 
-  it('原文ルビ(rubyHints)が形態素推定より優先され、ユーザー辞書は原文ルビよりさらに優先される', () => {
+  it('原文ルビ(rubyHints)が形態素推定より優先され、原文ルビはユーザー辞書より優先される', () => {
     const tokens = [
       mkTok('大人', 'おとな', 'otona'),
       mkTok('と', 'と', 'to', false),
@@ -68,13 +68,22 @@ describe('applyDictionaryToMorphemes', () => {
       { surface: '御二人', reading: 'おふたり' },
     ];
     const userDict: DictionaryEntry[] = [
-      { id: '1', surface: '御二人', reading: 'おふたり', romaji: 'o-futari' },
+      { id: '1', surface: '御二人', reading: 'ごにん', romaji: 'gonin' },
+      { id: '2', surface: '大人', reading: 'たいじん', romaji: 'taijin' },
     ];
 
     const res = applyRubyHintsAndDictionary(tokens, rubyHints, userDict)!;
-    // 「大人」は原文ルビが反映される
+    // 「大人」: 原文ルビ（うし）が辞書（たいじん）より優先される
     expect(res[0]).toMatchObject({ surface: '大人', hiragana: 'うし', romaji: 'ushi' });
-    // 「御二人」はユーザー辞書のローマ字上書きが最優先される
-    expect(res[2]).toMatchObject({ surface: '御二人', hiragana: 'おふたり', romaji: 'o-futari' });
+    // 「御二人」: 原文ルビ（おふたり）が辞書（ごにん）より優先される
+    expect(res[2]).toMatchObject({ surface: '御二人', hiragana: 'おふたり', romaji: 'ofutari' });
+  });
+
+  it('原文ルビがない語は、ユーザー辞書の読みが形態素推定より優先される', () => {
+    const tokens = [mkTok('吾輩', 'わがはい', 'wagahai')];
+    const userDict: DictionaryEntry[] = [{ id: '1', surface: '吾輩', reading: 'おれさま' }];
+
+    const res = applyRubyHintsAndDictionary(tokens, undefined, userDict)!;
+    expect(res[0]).toMatchObject({ surface: '吾輩', hiragana: 'おれさま', romaji: 'oresama' });
   });
 });

@@ -261,7 +261,8 @@ export function applyDictionaryToMorphemes(
 
 /**
  * 青空文庫の原文ルビ（rubyHints）とユーザー読み辞書を優先順位付きで形態素トークン列へ適用する。
- * 優先順位: ユーザー読み辞書（最優先） ＞ 青空文庫の原文ルビ ＞ 形態素解析の推定
+ * 優先順位: 青空文庫の原文ルビ（最優先） ＞ ユーザー読み辞書 ＞ 形態素解析の推定
+ * 適用順は「辞書 → 原文ルビ」。後から適用される原文ルビが辞書の結果を上書きする。
  */
 export function applyRubyHintsAndDictionary(
   tokens: MorphemeToken[] | undefined,
@@ -271,6 +272,10 @@ export function applyRubyHintsAndDictionary(
   if (!tokens || tokens.length === 0) return tokens;
   let current: MorphemeToken[] | undefined = tokens;
 
+  if (dictionary.length > 0) {
+    current = applyDictionaryToMorphemes(current, dictionary);
+  }
+
   if (rubyHints && rubyHints.length > 0) {
     const hintEntries: DictionaryEntry[] = rubyHints.map((h, i) => ({
       id: `ruby-hint-${i}`,
@@ -278,10 +283,6 @@ export function applyRubyHintsAndDictionary(
       reading: h.reading,
     }));
     current = applyDictionaryToMorphemes(current, hintEntries);
-  }
-
-  if (dictionary.length > 0) {
-    current = applyDictionaryToMorphemes(current, dictionary);
   }
 
   return current;

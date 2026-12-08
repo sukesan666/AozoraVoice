@@ -63,6 +63,8 @@ const api: AozoraApi = {
   exportAudiobook: (req: ExportAudiobookRequest) => ipcRenderer.invoke('export:start', req),
   exportBook: (req: ExportBookRequest) => ipcRenderer.invoke('export:book', req),
   cancelExportAudiobook: () => ipcRenderer.invoke('export:cancel'),
+  getAudioCacheStats: () => ipcRenderer.invoke('audioCache:stats'),
+  clearAudioCache: () => ipcRenderer.invoke('audioCache:clear'),
   onExportProgress: (listener: (event: ExportProgressEvent) => void) => {
     const handler = (_ipcEvent: Electron.IpcRendererEvent, data: ExportProgressEvent) => {
       listener(data);

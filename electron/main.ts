@@ -46,6 +46,7 @@ import {
 } from './services/aozoraCatalogService';
 import { loadAozoraFromUrl, loadLocalAozoraFile } from './services/aozoraLoader';
 import { cancelCurrentExport, exportAudiobook } from './services/audiobookExporter';
+import { clearAudioCache, getAudioCacheStats } from './services/audioCacheService';
 import { exportBookFile } from './services/bookExporter';
 import { listSystemFonts } from './services/fontService';
 import {
@@ -387,10 +388,13 @@ function registerIpcHandlers() {
 
   ipcMain.handle('aozora:loadLocalFile', async () => {
     const result = await dialog.showOpenDialog({
-      title: '青空文庫テキスト / HTML / ZIP を選択',
+      title: '青空文庫テキスト / HTML / ZIP / EPUB を選択',
       properties: ['openFile'],
       filters: [
-        { name: 'テキスト・青空文庫ファイル', extensions: ['txt', 'html', 'htm', 'xhtml', 'zip'] },
+        {
+          name: 'テキスト・青空文庫ファイル・EPUB',
+          extensions: ['txt', 'html', 'htm', 'xhtml', 'zip', 'epub'],
+        },
         { name: 'すべてのファイル', extensions: ['*'] },
       ],
     });
@@ -534,6 +538,14 @@ function registerIpcHandlers() {
 
   ipcMain.handle('export:cancel', async () => {
     cancelCurrentExport();
+  });
+
+  ipcMain.handle('audioCache:stats', async () => {
+    return getAudioCacheStats(path.join(getUserData(), 'audio-cache'));
+  });
+
+  ipcMain.handle('audioCache:clear', async () => {
+    return clearAudioCache(path.join(getUserData(), 'audio-cache'));
   });
 
   ipcMain.handle('export:book', async (_event, req: ExportBookRequest) => {

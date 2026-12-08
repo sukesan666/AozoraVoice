@@ -8,7 +8,7 @@
   <p>
     <a href="https://github.com/sukesan666/AozoraVoice/releases"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-indigo" alt="Platforms" /></a>
     <img src="https://img.shields.io/badge/UI%20Languages-10-sky" alt="10 UI Languages" />
-    <img src="https://img.shields.io/badge/TTS%20Engines-9-emerald" alt="9 TTS Engines" />
+    <img src="https://img.shields.io/badge/TTS%20Engines-11-emerald" alt="11 TTS Engines" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-slate" alt="MIT License" /></a>
   </p>
 </div>
@@ -19,14 +19,14 @@
 
 ### Aozora Bunko Reader & Script Studio
 - **Built-in Official Catalog & 50-on Index Browser**: Downloads and caches Aozora Bunko's official full catalog (`list_person_all_extended_utf8.zip`) for instant offline search by title/author (kanji or kana) and browsing by Japanese 50-on syllabary. Public-domain filter is enabled by default.
-- **Direct Import**: Load from Aozora book card URLs, XHTML, ZIP, or local `.txt` / `.html` / `.zip` files with automatic Shift_JIS (CP932) / UTF-8 encoding detection.
+- **Direct Import**: Load from Aozora book card URLs, XHTML, ZIP, or local `.txt` / `.html` / `.zip` / `.epub` files with automatic Shift_JIS (CP932) / UTF-8 encoding detection. DRM-protected EPUB files are not supported.
 - **Smart Ruby & Note Parser**: Automatically cleans Aozora ruby (`《》`, `｜`) and editorial notes (`［＃...］`) into clean display text and accurate TTS reading text, while preserving bibliographic colophon metadata.
 - **Horizontal 3-Tier Cards & Vertical Reading Mode**:
   - Switch between 3-tier cards (**Text / Reading / Translation**) and a **traditional Japanese vertical paperback view** (`writing-mode: vertical-rl` with wheel scrolling and click-to-play).
   - **Morphological Ruby (`kuromoji`)**: Display **Furigana** or **Hepburn Romaji ruby** above words (with proper particle pronunciation `は → wa`, `へ → e`, `を → o`) for Japanese learners.
 - **My Library & Unsaved Guard**: Save books along with readings, character casts, voice assignments, custom pronunciation dictionaries, and translations (`Ctrl+S`).
 
-### 9 Supported TTS Engines
+### 11 Supported TTS Engines
 Choose from free local engines, free cloud neural voices, or paid APIs:
 
 | Engine | Type | Default Endpoint / Notes |
@@ -38,7 +38,9 @@ Choose from free local engines, free cloud neural voices, or paid APIs:
 | **COEIROINK v2** | Local (Free) | `http://127.0.0.1:50032` |
 | **Style-Bert-VITS2** | Local (Free) | `http://127.0.0.1:5000` (with `style_weight` control) |
 | **Kokoro-FastAPI** | Local / Colab (Free) | `http://127.0.0.1:8880/v1` (OpenAI-compatible multilingual TTS) |
-| **Edge TTS** | Cloud (Free, No API Key) | Built-in `msedge-tts` with multilingual neural voices |
+| **Voiceger** | Local (Free) | `http://127.0.0.1:9880` (GPT-SoVITS-based multilingual TTS; Voiceger API or VOICEVOX-compatible connector) |
+| **Edge TTS** | Cloud (Free, No API Key) | Built-in `msedge-tts` with multilingual neural voices. Unofficial endpoint, so it may stop working after upstream changes |
+| **Google TTS** | Cloud (Free, No API Key) | Google Translate voice endpoint. Unofficial, so it may stop working after upstream changes |
 | **OpenAI TTS** | Cloud (BYOK) | Uses your encrypted OpenAI API key |
 
 ### AI Auto-Casting & Literary Translation (BYOK / Local / Colab)
@@ -49,7 +51,10 @@ Choose from free local engines, free cloud neural voices, or paid APIs:
 
 ### Export Audiobooks, Subtitles & Translated Books
 - **Audiobook & Subtitle Export** (bundled FFmpeg, per-line SHA-256 WAV disk cache):
-  - **M4B** with chapter markers (`FFMETADATA1`) and **MP3 (192kbps)**, plus optional chapter-split MP3s.
+  - **M4B** and **MP3 (192kbps)**, both with chapter markers (`FFMETADATA1`), plus optional chapter-split MP3s.
+  - **FLAC** and **WAV** (uncompressed). These formats cannot hold chapter markers, so chapter positions are written to a `.cue` sheet next to the audio file.
+  - **Chapter selection**: export only the chapters you choose.
+  - **Audio cache**: check how much audio is cached and clear it from the export screen. Audio is generated again on the next export.
   - **Loudness Normalization** (`loudnorm`) to balance volume across different character voices.
   - **Synced Subtitles (`.srt`)**: Original, translation, or bilingual with optional character names and line wrapping.
   - Automatic `_credits.txt` generation.

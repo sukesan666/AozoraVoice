@@ -41,7 +41,7 @@ export const JA_MESSAGES = {
   'source.loading': '読み込み中...',
   'source.urlHint': '図書カードページ・XHTML・ZIPのどれでも自動対応します。',
   'source.localTitle': '手元のファイルを開く',
-  'source.localButton': '.txt / .html / .zip を選択',
+  'source.localButton': '.txt / .html / .zip / .epub を選択',
   'source.samplesTitle': '名作サンプル',
   'source.offlineDemo': 'オフラインデモ',
 
@@ -306,7 +306,7 @@ export const EN_MESSAGES: Record<MessageKey, string> = {
   'source.loading': 'Loading...',
   'source.urlHint': 'Supports book card pages, XHTML, and ZIP automatically.',
   'source.localTitle': 'Open local file',
-  'source.localButton': 'Choose .txt / .html / .zip',
+  'source.localButton': 'Choose .txt / .html / .zip / .epub',
   'source.samplesTitle': 'Classic Samples',
   'source.offlineDemo': 'Offline Demo',
 

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, X } from 'lucide-react';
-import { applyDictionary } from '@shared/aozoraParser';
+import { applyPreparedDictionaryKeepingRuby, prepareDictionary } from '@shared/aozoraParser';
 import type { ImportedDictionaryItem } from '@shared/dictionaryIO';
 import { MENU_MESSAGES } from '@shared/locales';
 import { getLocalizedEngineName } from '@shared/ttsEngineLocales';
@@ -816,7 +816,11 @@ export default function App() {
           : (line.customReadingText ?? line.readingText);
       const textToSpeak = useTranslation
         ? baseReading
-        : applyDictionary(baseReading, dictionaryRef.current);
+        : applyPreparedDictionaryKeepingRuby(
+            baseReading,
+            prepareDictionary(dictionaryRef.current),
+            line.rubyHints,
+          );
 
       const cacheKey = [
         settings.engine,

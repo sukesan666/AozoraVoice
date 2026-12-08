@@ -4,7 +4,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import ffmpegPath from 'ffmpeg-static';
-import { applyPreparedDictionary, prepareDictionary } from '../../src/shared/aozoraParser';
+import {
+  applyPreparedDictionaryKeepingRuby,
+  filterDocumentByChapters,
+  prepareDictionary,
+} from '../../src/shared/aozoraParser';
 import { getEnginePreset } from '../../src/shared/ttsEngines';
 import { resolveVoiceForLanguage } from '../../src/shared/ttsVoiceMatcher';
 import type {
@@ -14,6 +18,7 @@ import type {
   ScriptLine,
   SubtitleMode,
 } from '../../src/shared/types';
+import { buildCueContent } from './cueSheet';
 import { synthesizeSpeech, type TtsServiceAuth } from './ttsService';
 
 export interface WavFormatInfo {
@@ -351,7 +356,9 @@ export async function exportAudiobook(
   auth?: TtsServiceAuth,
 ): Promise<ExportAudiobookResult> {
   activeExportCancelled = false;
-  const { document: doc, voiceSettings, dictionary } = req;
+  const { voiceSettings, dictionary } = req;
+  // 章の指定があれば、その章の行だけを書き出す
+  const doc = filterDocumentByChapters(req.document, req.chapterIndices);
 
   if (!doc.lines.length) {
     throw new Error('書き出す台本行がありません。');
@@ -414,9 +421,10 @@ export async function exportAudiobook(
           useTranslation && translatedText
             ? translatedText
             : (line.customReadingText ?? line.readingText);
+        // 原文ルビの読みは辞書で上書きしない（優先順位: 原文ルビ ＞ 読み辞書）
         const textToSpeak = useTranslation
           ? baseReading
-          : applyPreparedDictionary(baseReading, preparedDictionary);
+          : applyPreparedDictionaryKeepingRuby(baseReading, preparedDictionary, line.rubyHints);
 
         const hash = computeCacheKey([
           voiceSettings.engine,
@@ -606,7 +614,13 @@ export async function exportAudiobook(
     await fs.writeFile(concatListPath, `${concatEntries.join('\n')}\n`, 'utf-8');
 
     const mainOutputPath = path.join(req.outputDir, `${safeBaseName}.${req.format}`);
-    const audioFilterArgs = req.normalizeLoudness ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'] : [];
+    // loudnorm は出力を 192kHz にしてしまうため、サンプリング周波数を明示する。
+    // FLAC / WAV は元の音声と同じ周波数（容量を増やさない）、MP3 / M4B は 48kHz にそろえる。
+    const loudnormSampleRate =
+      req.format === 'flac' || req.format === 'wav' ? baseFormat.sampleRate : 48000;
+    const audioFilterArgs = req.normalizeLoudness
+      ? ['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-ar', String(loudnormSampleRate)]
+      : [];
 
     if (req.format === 'm4b') {
       const metaPath = path.join(tempDir, 'ffmetadata.txt');
@@ -638,7 +652,15 @@ export async function exportAudiobook(
         'mp4',
         mainOutputPath,
       ]);
-    } else {
+    } else if (req.format === 'mp3') {
+      // MP3 にも章情報（ID3v2 の CHAP フレーム）を埋め込む。
+      // タイトル・作者・アルバム名は ffmetadata 経由で渡す（M4B と同じ経路）。
+      const metaPath = path.join(tempDir, 'ffmetadata-mp3.txt');
+      await fs.writeFile(
+        metaPath,
+        buildFfmetadataContent(doc.title, doc.author, chapterRanges),
+        'utf-8',
+      );
       await runFfmpeg([
         '-y',
         '-f',
@@ -647,19 +669,62 @@ export async function exportAudiobook(
         '0',
         '-i',
         concatListPath,
+        '-i',
+        metaPath,
+        '-map_metadata',
+        '1',
+        '-map_chapters',
+        '1',
         ...audioFilterArgs,
-        '-metadata',
-        `title=${doc.title}`,
-        '-metadata',
-        `artist=${doc.author}`,
-        '-metadata',
-        `album=${doc.title}`,
+        // 古いプレーヤーでも章を読めるよう ID3v2.3 で書く
+        '-id3v2_version',
+        '3',
         '-c:a',
         'libmp3lame',
         '-b:a',
         '192k',
         mainOutputPath,
       ]);
+    } else {
+      // FLAC / WAV: 章情報は埋め込めないため、章の位置を .cue ファイルに書き出す
+      const losslessMetaPath = path.join(tempDir, 'ffmetadata-lossless.txt');
+      await fs.writeFile(
+        losslessMetaPath,
+        buildFfmetadataContent(doc.title, doc.author, chapterRanges),
+        'utf-8',
+      );
+      const codecArgs =
+        req.format === 'flac' ? ['-c:a', 'flac', '-sample_fmt', 's16'] : ['-c:a', 'pcm_s16le'];
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        '-i',
+        losslessMetaPath,
+        '-map_metadata',
+        '1',
+        ...audioFilterArgs,
+        ...codecArgs,
+        mainOutputPath,
+      ]);
+
+      if (chapterRanges.length > 0) {
+        const cueContent = buildCueContent({
+          fileName: path.basename(mainOutputPath),
+          title: doc.title,
+          author: doc.author,
+          chapters: chapterRanges.map((c) => ({ title: c.title, startMs: c.startMs })),
+        });
+        await fs.writeFile(
+          path.join(req.outputDir, `${safeBaseName}.cue`),
+          `﻿${cueContent}`,
+          'utf-8',
+        );
+      }
     }
     audioFiles.push(mainOutputPath);
 

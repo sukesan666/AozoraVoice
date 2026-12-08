@@ -101,7 +101,7 @@ export const TTS_ENGINE_PRESETS: TtsEnginePreset[] = [
     shortName: 'MS Edge TTS',
     defaultUrl: 'https://speech.platform.bing.com',
     description: 'Microsoft製の無料ニューラル音声。APIキー不要で英語・中国語・韓国語・欧州語・日本語に対応',
-    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。',
+    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。非公式の仕組みのため、急に使えなくなることがあります。その場合はアプリを最新版に更新してください。',
     isMultilingual: true,
   },
   {
@@ -110,7 +110,7 @@ export const TTS_ENGINE_PRESETS: TtsEnginePreset[] = [
     shortName: 'Google TTS',
     defaultUrl: 'https://translate.googleapis.com',
     description: 'Google翻訳の無料音声合成。APIキー不要で日本語・英語・中国語・韓国語・欧州語に対応',
-    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。',
+    guideHint: 'インターネット接続があればAPIキー不要ですぐ利用できます。「再確認」を押してください。非公式の仕組みのため、急に使えなくなることがあります。その場合はアプリを最新版に更新してください。',
     isMultilingual: true,
   },
   {

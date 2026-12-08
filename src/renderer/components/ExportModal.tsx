@@ -19,6 +19,7 @@ import {
 } from '@shared/fonts';
 import type {
   AozoraDocument,
+  AudioCacheStats,
   AudiobookFormat,
   BookExportContentMode,
   BookExportFormat,
@@ -55,6 +56,12 @@ function formatDuration(ms: number): string {
   return `${m}分${s}秒`;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const ExportModal: React.FC<ExportModalProps> = ({
   open,
   onClose,
@@ -67,6 +74,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   displaySettings,
 }) => {
   const { locale, t } = useI18n();
+  // 新しい文言は日本語と英語のみ。それ以外の言語では英語で表示する
+  const tl = (ja: string, en: string) => (locale === 'ja' ? ja : en);
   const [exportTab, setExportTab] = useState<'audio' | 'book'>('audio');
   const [outputDir, setOutputDir] = useState('');
   const [format, setFormat] = useState<AudiobookFormat>('m4b');
@@ -97,6 +106,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [progress, setProgress] = useState<ExportProgressEvent | null>(null);
   const [result, setResult] = useState<ExportAudiobookResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 書き出さない章（除外された章の index を保持する。初期値は全章を書き出す）
+  const [excludedChapters, setExcludedChapters] = useState<Set<number>>(() => new Set());
+  const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -106,7 +118,41 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => unsubscribe();
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    void window.aozoraApi
+      .getAudioCacheStats()
+      .then(setCacheStats)
+      .catch(() => setCacheStats(null));
+  }, [open]);
+
   if (!open) return null;
+
+  // 書き出せる章の一覧（導入部分は index 0）
+  const chapterOptions: Array<{ index: number; title: string }> = [
+    ...(document.lines.some((l) => l.chapterIndex === 0)
+      ? [{ index: 0, title: tl('導入', 'Introduction') }]
+      : []),
+    ...document.chapters.map((c) => ({ index: c.index, title: c.title })),
+  ];
+
+  const refreshCacheStats = async () => {
+    try {
+      setCacheStats(await window.aozoraApi.getAudioCacheStats());
+    } catch {
+      setCacheStats(null);
+    }
+  };
+
+  const handleClearCache = async () => {
+    const message = tl(
+      '音声キャッシュを削除しますか？\n次回の書き出しで、音声を作り直します。',
+      'Delete the audio cache? Audio will be generated again next time.',
+    );
+    if (!window.confirm(message)) return;
+    await window.aozoraApi.clearAudioCache();
+    await refreshCacheStats();
+  };
 
   const handleSelectDir = async () => {
     const dir = await window.aozoraApi.selectOutputDirectory();
@@ -125,13 +171,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const runExport = async (targetDir: string) => {
+    const selectedChapterIndices = chapterOptions
+      .map((o) => o.index)
+      .filter((i) => !excludedChapters.has(i));
+    if (selectedChapterIndices.length === 0) {
+      setError(tl('書き出す章を1つ以上選んでください。', 'Select at least one chapter to export.'));
+      return;
+    }
+    const allChaptersSelected = selectedChapterIndices.length === chapterOptions.length;
+    const selectedLineCount = document.lines.filter((l) =>
+      selectedChapterIndices.includes(l.chapterIndex),
+    ).length;
+
     setExporting(true);
     setError(null);
     setResult(null);
     setProgress({
       phase: 'synthesizing',
       current: 0,
-      total: document.lines.length,
+      total: selectedLineCount,
       cachedHits: 0,
       message: '書き出しを準備しています...',
     });
@@ -150,6 +208,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         dictionary,
         outputDir: targetDir,
         format,
+        chapterIndices: allChaptersSelected ? undefined : selectedChapterIndices,
         speechSource,
         splitByChapter,
         normalizeLoudness,
@@ -168,6 +227,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setError(err instanceof Error ? err.message : '書き出し中にエラーが発生しました。');
     } finally {
       setExporting(false);
+      void refreshCacheStats();
     }
   };
 
@@ -448,6 +508,38 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <div className="font-bold">{t('export.mp3Title')}</div>
                 <div className="mt-0.5 text-[11px] opacity-80">{t('export.mp3Desc')}</div>
               </button>
+
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('flac')}
+                className={`rounded-lg border p-2.5 text-left transition ${
+                  format === 'flac'
+                    ? 'border-emerald-500 bg-emerald-950/40 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <div className="font-bold">FLAC</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  {tl('無圧縮（音質劣化なし）。章は .cue ファイルで伝えます', 'Lossless. Chapters go in a .cue file')}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => setFormat('wav')}
+                className={`rounded-lg border p-2.5 text-left transition ${
+                  format === 'wav'
+                    ? 'border-emerald-500 bg-emerald-950/40 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <div className="font-bold">WAV</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  {tl('無圧縮。編集ソフトで使いやすい形式。章は .cue ファイルで伝えます', 'Uncompressed, easy to edit. Chapters go in a .cue file')}
+                </div>
+              </button>
             </div>
 
             <div className="space-y-2 pt-1">
@@ -480,7 +572,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <label className="flex cursor-pointer items-center gap-2 text-slate-300">
                 <input
                   type="checkbox"
-                  disabled={exporting || document.chapters.length < 2}
+                  disabled={
+                    exporting ||
+                    document.chapters.length < 2 ||
+                    format === 'flac' ||
+                    format === 'wav'
+                  }
                   checked={splitByChapter}
                   onChange={(e) => setSplitByChapter(e.target.checked)}
                   className="accent-emerald-500"
@@ -490,6 +587,68 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </span>
               </label>
             </div>
+          </div>
+
+          {/* 書き出す章 */}
+          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-slate-200">{tl('書き出す章', 'Chapters to export')}</div>
+              <button
+                type="button"
+                disabled={exporting || excludedChapters.size === 0}
+                onClick={() => setExcludedChapters(new Set())}
+                className="text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-40"
+              >
+                {tl('すべて選ぶ', 'Select all')}
+              </button>
+            </div>
+            <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+              {chapterOptions.map((opt) => (
+                <label
+                  key={opt.index}
+                  className="flex cursor-pointer items-center gap-2 text-slate-300"
+                >
+                  <input
+                    type="checkbox"
+                    disabled={exporting}
+                    checked={!excludedChapters.has(opt.index)}
+                    onChange={(e) =>
+                      setExcludedChapters((prev) => {
+                        const next = new Set(prev);
+                        if (e.target.checked) {
+                          next.delete(opt.index);
+                        } else {
+                          next.add(opt.index);
+                        }
+                        return next;
+                      })
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span className="truncate">{opt.title}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* 音声キャッシュ */}
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div>
+              <div className="font-semibold text-slate-200">{tl('音声キャッシュ', 'Audio cache')}</div>
+              <div className="mt-0.5 text-[11px] text-slate-400">
+                {cacheStats
+                  ? `${cacheStats.fileCount} ${tl('件', 'files')} / ${formatBytes(cacheStats.totalBytes)}`
+                  : '—'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={exporting || !cacheStats || cacheStats.fileCount === 0}
+              onClick={() => void handleClearCache()}
+              className="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              {tl('キャッシュを削除', 'Clear cache')}
+            </button>
           </div>
 
           {/* 字幕（.srt）＆クレジット設定 */}

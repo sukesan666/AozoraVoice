@@ -5,6 +5,7 @@ import * as cheerio from 'cheerio';
 import iconv from 'iconv-lite';
 import { parseAozoraPlainText, parseAozoraXhtml } from '../../src/shared/aozoraParser';
 import type { AozoraDocument } from '../../src/shared/types';
+import { parseEpubBuffer } from './epubLoader';
 
 /**
  * バイト列からShift_JIS(CP932)かUTF-8かを推定してデコードする
@@ -128,6 +129,10 @@ export async function loadLocalAozoraFile(filePath: string): Promise<AozoraDocum
 
   if (ext === '.zip') {
     return parseAozoraZipBuffer(buf, filePath);
+  }
+
+  if (ext === '.epub') {
+    return parseEpubBuffer(buf, filePath);
   }
 
   if (ext === '.html' || ext === '.htm' || ext === '.xhtml') {

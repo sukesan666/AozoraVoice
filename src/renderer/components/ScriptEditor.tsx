@@ -25,7 +25,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { applyPreparedDictionary, prepareDictionary } from '@shared/aozoraParser';
+import { applyPreparedDictionaryKeepingRuby, prepareDictionary } from '@shared/aozoraParser';
 import {
   applyDictionaryToMorphemes,
   applyRubyHintsAndDictionary,
@@ -1412,7 +1412,11 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
   }) => {
     const { locale, t } = useI18n();
     const baseReading = line.customReadingText ?? line.readingText;
-    const effectiveReading = applyPreparedDictionary(baseReading, preparedDictionary);
+    const effectiveReading = applyPreparedDictionaryKeepingRuby(
+      baseReading,
+      preparedDictionary,
+      line.rubyHints,
+    );
     const effectiveTokens = applyRubyHintsAndDictionary(tokens, line.rubyHints, dictionary);
     const hasReadingDiff = effectiveReading !== line.displayText;
     const translationText = line.translations?.[displaySettings.translationLang] ?? '';
