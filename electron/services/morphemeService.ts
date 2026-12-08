@@ -373,7 +373,8 @@ export async function analyzeMorphemesBatch(
   texts: string[],
 ): Promise<Record<string, MorphemeToken[]>> {
   const uniqueTexts = Array.from(new Set(texts.filter((t) => t.trim().length > 0)));
-  const result: Record<string, MorphemeToken[]> = {};
+  // 本文が「__proto__」などの語でも普通のキーとして扱えるよう、素の表を使う
+  const result: Record<string, MorphemeToken[]> = Object.create(null);
   const uncached: string[] = [];
 
   for (const text of uniqueTexts) {

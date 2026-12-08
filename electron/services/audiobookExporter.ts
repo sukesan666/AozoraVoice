@@ -69,6 +69,37 @@ export async function writeCacheFileAtomic(targetPath: string, data: Buffer): Pr
   }
 }
 
+/**
+ * WAV の「大きさ」欄を、実際のデータの長さに合わせて書き直す。
+ * 一部の音声合成エンジンは逐次送信のため大きさ欄を 0 や最大値のままにして返す。
+ * そのままだと再生時間が 0 と計算されたり、結合時に音が欠けたりするため。
+ */
+export function normalizeWavSizes(buf: Buffer): Buffer {
+  if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    return buf;
+  }
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    if (chunkId === 'data') {
+      const actual = buf.length - dataStart;
+      // 大きさ欄が 0 か、実際より大きい（逐次送信の目印）ときだけ書き直す。
+      // データの後ろに別の情報が付いている正常なファイルは触らない。
+      if (chunkSize === 0 || chunkSize > actual) {
+        const out = Buffer.from(buf);
+        out.writeUInt32LE(actual, offset + 4);
+        out.writeUInt32LE(out.length - 8, 4);
+        return out;
+      }
+      return buf;
+    }
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+  return buf;
+}
+
 export function parseWavHeader(buf: Buffer): WavFormatInfo {
   if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
     throw new Error('有効なWAVファイルではありません。');
@@ -527,7 +558,7 @@ export async function exportAudiobook(
                   },
                   auth,
                 );
-                const buf = Buffer.from(res.audioBase64, 'base64');
+                const buf = normalizeWavSizes(Buffer.from(res.audioBase64, 'base64'));
                 // 壊れた音声を残さないよう、確認してから一時ファイル経由で保存する
                 parseWavHeader(buf);
                 await writeCacheFileAtomic(cachedWavPath, buf);

@@ -82,6 +82,17 @@ interface ScriptEditorProps {
   onOpenExternalUrl?: (url: string) => void;
 }
 
+/**
+ * 解析結果の表から、その行の結果だけを取り出す。
+ * 本文がちょうど「constructor」などの語のとき、表に元からある仕組みを結果と取り違えて画面が壊れるのを防ぐ。
+ */
+function lookupTokens(
+  map: Record<string, MorphemeToken[]>,
+  text: string,
+): MorphemeToken[] | undefined {
+  return Object.prototype.hasOwnProperty.call(map, text) ? map[text] : undefined;
+}
+
 const LEGACY_FONT_SCALE: Record<FontSizeId, number> = {
   sm: 90,
   base: 100,
@@ -270,7 +281,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   useEffect(() => {
     if (locale === 'ja') return;
     const title = document?.title?.trim();
-    if (!title || morphemeMapRef.current[document!.title]) {
+    if (!title || lookupTokens(morphemeMapRef.current, document!.title)) {
       return;
     }
     let cancelled = false;
@@ -304,7 +315,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     const targets: string[] = [];
     for (const l of document.lines) {
       const txt = l.displayText;
-      if (txt.trim().length > 0 && !currentMap[txt] && !seen.has(txt)) {
+      if (txt.trim().length > 0 && !lookupTokens(currentMap, txt) && !seen.has(txt)) {
         seen.add(txt);
         targets.push(txt);
       }
@@ -565,10 +576,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                   locale !== 'ja' ? 'aozora-title-ruby ' : ''
                 }truncate text-lg font-bold text-slate-100`}
               >
-                {locale !== 'ja' && morphemeMap[document.title]
+                {locale !== 'ja' && lookupTokens(morphemeMap, document.title)
                   ? (
-                      applyDictionaryToMorphemes(morphemeMap[document.title], dictionary) ??
-                      morphemeMap[document.title]
+                      applyDictionaryToMorphemes(lookupTokens(morphemeMap, document.title), dictionary) ??
+                      lookupTokens(morphemeMap, document.title) ??
+                      []
                     ).map((tok, idx) =>
                       tok.isSymbol || !tok.romaji ? (
                         <React.Fragment key={`${idx}-${tok.surface}`}>{tok.surface}</React.Fragment>
@@ -1244,7 +1256,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 const isFindActive = activeFindLineIndex === line.index;
                 const isFindMatched = findOpen && matchedLineSet.has(line.index);
                 const tokens = applyRubyHintsAndDictionary(
-                  morphemeMap[line.displayText],
+                  lookupTokens(morphemeMap, line.displayText),
                   line.rubyHints,
                   dictionary,
                 );
@@ -1316,7 +1328,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 line={line}
                 dictionary={dictionary}
                 preparedDictionary={preparedDictionary}
-                tokens={morphemeMap[line.displayText]}
+                tokens={lookupTokens(morphemeMap, line.displayText)}
                 characters={characters}
                 characterEntry={characterMap.get(line.character)}
                 displaySettings={displaySettings}

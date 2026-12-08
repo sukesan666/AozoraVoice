@@ -337,9 +337,27 @@ export async function getCatalogStatus(cacheDir: string): Promise<AozoraCatalogS
   };
 }
 
+// 同時に何度も呼ばれても（画面を開いた直後の状態確認と検索など）、ダウンロードは1回にまとめる
+let activeSync: Promise<AozoraCatalogStatus> | null = null;
+
 export async function syncAozoraCatalog(
   cacheDir: string,
   forceRefresh = false,
+): Promise<AozoraCatalogStatus> {
+  if (activeSync) return activeSync;
+  activeSync = syncAozoraCatalogInner(cacheDir, forceRefresh);
+  try {
+    return await activeSync;
+  } finally {
+    activeSync = null;
+  }
+}
+
+const CATALOG_DOWNLOAD_TIMEOUT_MS = 120_000;
+
+async function syncAozoraCatalogInner(
+  cacheDir: string,
+  forceRefresh: boolean,
 ): Promise<AozoraCatalogStatus> {
   if (!forceRefresh) {
     const loaded = await tryLoadCacheFromDisk(cacheDir);
@@ -355,16 +373,30 @@ export async function syncAozoraCatalog(
     }
   }
 
-  const res = await fetch(AOZORA_CATALOG_ZIP_URL, {
-    headers: {
-      'User-Agent': 'AozoraVoice/0.1 (+https://github.com/aozora-voice)',
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`青空文庫カタログの取得に失敗しました (HTTP ${res.status})`);
+  // 通信が途中で止まっても、いつまでも「取得中」のままにならないよう時間切れを設ける
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CATALOG_DOWNLOAD_TIMEOUT_MS);
+  let zipBuf: Buffer;
+  try {
+    const res = await fetch(AOZORA_CATALOG_ZIP_URL, {
+      headers: {
+        'User-Agent': 'AozoraVoice/0.1 (+https://github.com/aozora-voice)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`青空文庫カタログの取得に失敗しました (HTTP ${res.status})`);
+    }
+    zipBuf = Buffer.from(await res.arrayBuffer());
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error('青空文庫カタログの取得が時間切れになりました。通信環境を確認して、もう一度お試しください。');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 
-  const zipBuf = Buffer.from(await res.arrayBuffer());
   const zip = new AdmZip(zipBuf);
   const csvEntry = zip
     .getEntries()
@@ -385,11 +417,11 @@ export async function syncAozoraCatalog(
   memoryUpdatedAt = updatedAt;
 
   await fs.mkdir(cacheDir, { recursive: true });
-  await fs.writeFile(
-    getCacheFilePath(cacheDir),
-    JSON.stringify({ updatedAt, items } satisfies CatalogCacheFile),
-    'utf-8',
-  );
+  // 一時ファイルに書いてから入れ替える（途中で止まってもキャッシュが壊れない）
+  const cachePath = getCacheFilePath(cacheDir);
+  const tmpPath = `${cachePath}.${process.pid}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify({ updatedAt, items } satisfies CatalogCacheFile), 'utf-8');
+  await fs.rename(tmpPath, cachePath);
 
   return {
     loaded: true,

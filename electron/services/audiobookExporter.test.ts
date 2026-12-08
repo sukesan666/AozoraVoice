@@ -70,3 +70,19 @@ describe('audiobookExporter', () => {
     expect(credits).toContain('VOICEVOX:ずんだもん（ノーマル）');
   });
 });
+
+describe('normalizeWavSizes', () => {
+  it('大きさ欄が 0 の WAV を、実際の長さに合わせて直す', async () => {
+    const { createSilenceWavBuffer, normalizeWavSizes, parseWavHeader } = await import('./audiobookExporter');
+    const wav = createSilenceWavBuffer(1000, 24000, 1, 16);
+    const broken = Buffer.from(wav);
+    broken.writeUInt32LE(0, 40); // data の大きさ欄
+    expect(parseWavHeader(broken).durationMs).toBe(0);
+    expect(parseWavHeader(normalizeWavSizes(broken)).durationMs).toBe(1000);
+  });
+  it('正常な WAV はそのまま', async () => {
+    const { createSilenceWavBuffer, normalizeWavSizes } = await import('./audiobookExporter');
+    const wav = createSilenceWavBuffer(500, 24000, 1, 16);
+    expect(normalizeWavSizes(wav)).toBe(wav);
+  });
+});
