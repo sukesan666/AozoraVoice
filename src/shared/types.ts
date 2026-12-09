@@ -67,6 +67,10 @@ export interface DisplaySettings {
   showSamples?: boolean;
   theme?: ThemeId;
   sidebarCollapsed?: boolean;
+  /** ふりがな表示でルビをつける漢字の範囲（'all' / 'non-kyoiku' / 'non-joyo'。既定 'all'） */
+  furiganaLevel?: string;
+  /** 本文の語にマウスを乗せたときに読みを表示する */
+  showHoverReading?: boolean;
   displayToolbarCollapsed?: boolean;
 }
 
@@ -236,6 +240,40 @@ export interface SynthesizeResponse {
   /** Base64エンコードされたWAV音声データ */
   audioBase64: string;
   mimeType: 'audio/wav';
+}
+
+/** 学習者向けの単語帳の1項目 */
+export interface VocabEntry {
+  id: string;
+  /** 語（本文で選んだ表記） */
+  surface: string;
+  /** 読み（ひらがな） */
+  reading: string;
+  /** 意味・メモ（学習者が自分で書く） */
+  meaning: string;
+  /** その語が出てきた文 */
+  sentence: string;
+  /** その文の読み上げ用テキスト（辞書の読みを反映済み） */
+  sentenceSpeech: string;
+  /** その文の翻訳（あれば） */
+  translation?: string;
+  bookTitle: string;
+  bookAuthor: string;
+  addedAt: string;
+}
+
+export interface VocabAnkiExportRequest {
+  entries: VocabEntry[];
+  outputDir: string;
+  /** 例文の読み上げ音声も書き出すときの合成設定（null なら音声なし） */
+  audio: Omit<SynthesizeRequest, 'text'> | null;
+}
+
+export interface VocabAnkiExportResult {
+  tsvFile: string;
+  mediaDir: string | null;
+  audioCount: number;
+  audioFailed: number;
 }
 
 export interface AivisModelInstallResult {
@@ -454,6 +492,14 @@ export interface AppUpdateInfo {
   publishedAt?: string;
 }
 
+/**
+ * リピーティング練習モード
+ * - off: 通常の連続再生
+ * - gap1 / gap2 / gap3: 1行読むごとに、その行と同じ長さの「声に出す間」をあける。
+ *   数字はその行を何回読むか
+ */
+export type PracticeMode = 'off' | 'gap1' | 'gap2' | 'gap3';
+
 /** メインプロセスの globalShortcut から届くメディアキー操作 */
 export type MediaKeyAction = 'play-pause' | 'next' | 'previous';
 
@@ -563,6 +609,10 @@ export interface AozoraApi {
   onAddToDictionaryRequest: (listener: (text: string) => void) => () => void;
   /** 語句を調べる検索先メニュー（右クリックと同じもの）をマウス位置に出す */
   showSearchMenu: (text: string) => void;
+  /** 単語帳を Anki 用の TSV（と例文の音声）に書き出す */
+  exportVocabAnki: (req: VocabAnkiExportRequest) => Promise<VocabAnkiExportResult>;
+  /** 本文の右クリック「単語帳に追加」で選んだ語を受け取る */
+  onAddToVocabRequest: (listener: (text: string) => void) => () => void;
   /** 読み上げ中だけメディアキーを使う（それ以外は他のアプリに譲る） */
   setMediaKeysActive: (active: boolean) => void;
   listSystemFonts: () => Promise<string[]>;

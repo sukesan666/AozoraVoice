@@ -182,3 +182,33 @@ html[data-theme='pink'] ::-webkit-scrollbar-thumb:hover {
   width: 35%;
   animation: aozora-indeterminate 1.2s ease-in-out infinite;
 }
+
+/* 本文の語にマウスを乗せると読みを表示する（学習者向け） */
+.aozora-hover-word {
+  position: relative;
+  border-bottom: 1px dotted rgb(129 140 248 / 0.45);
+  cursor: help;
+}
+.aozora-hover-word:hover {
+  background-color: rgb(99 102 241 / 0.18);
+  border-radius: 2px;
+}
+.aozora-hover-word:hover::after {
+  content: attr(data-reading);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+  z-index: 30;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgb(15 23 42 / 0.96);
+  border: 1px solid rgb(99 102 241 / 0.6);
+  color: rgb(224 231 255);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  writing-mode: horizontal-tb;
+  pointer-events: none;
+}

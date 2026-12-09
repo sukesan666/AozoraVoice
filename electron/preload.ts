@@ -132,6 +132,16 @@ const api: AozoraApi = {
   },
   setMediaKeysActive: (active: boolean) => ipcRenderer.send('app:setMediaKeysActive', active),
   showSearchMenu: (text: string) => ipcRenderer.send('app:showSearchMenu', text),
+  exportVocabAnki: (req) => ipcRenderer.invoke('vocab:exportAnki', req),
+  onAddToVocabRequest: (listener) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, text: unknown) => {
+      if (typeof text === 'string' && text.trim()) listener(text);
+    };
+    ipcRenderer.on('app:addToVocab', handler);
+    return () => {
+      ipcRenderer.removeListener('app:addToVocab', handler);
+    };
+  },
   onAddToDictionaryRequest: (listener) => {
     const handler = (_ipcEvent: Electron.IpcRendererEvent, text: unknown) => {
       if (typeof text === 'string' && text.trim()) listener(text);

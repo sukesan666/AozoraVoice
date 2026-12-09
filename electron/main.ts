@@ -26,6 +26,7 @@ import type {
   MediaKeyAction,
   MorphemeEnginePreference,
   SaveAiSettingsRequest,
+  VocabAnkiExportRequest,
   SavedBookProject,
   SynthesizeRequest,
   ThemeId,
@@ -49,6 +50,7 @@ import {
 } from './services/aozoraCatalogService';
 import { loadAozoraFromUrl, loadLocalAozoraFile } from './services/aozoraLoader';
 import { cancelCurrentExport, exportAudiobook } from './services/audiobookExporter';
+import { exportVocabForAnki } from './services/vocabExporter';
 import { clearAudioCache, getAudioCacheStats } from './services/audioCacheService';
 import { exportBookFile } from './services/bookExporter';
 import { listSystemFonts } from './services/fontService';
@@ -447,6 +449,15 @@ function createWindow() {
             }
           },
         },
+        {
+          // 学習者向けの単語帳へ、語とその語が出てきた文を保存する
+          label: m.addToVocab,
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('app:addToVocab', searchText.slice(0, 50));
+            }
+          },
+        },
         { type: 'separator' },
         ...buildDictionarySearchMenuItems(searchText),
       );
@@ -579,6 +590,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle('tts:synthesize', async (_event, req: SynthesizeRequest) => {
     return synthesizeSpeech(req, await getTtsAuth());
+  });
+
+  ipcMain.handle('vocab:exportAnki', async (_event, req: VocabAnkiExportRequest) => {
+    return exportVocabForAnki(req, await getTtsAuth());
   });
 
   ipcMain.handle('aivis:installHubModel', async (_event, input: string, baseUrl?: string) => {

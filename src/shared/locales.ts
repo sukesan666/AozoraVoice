@@ -37,6 +37,7 @@ export interface MenuLocaleStrings {
   searchOn: string; // uses {site}
   searchReadingGoogle: string;
   addToDictionary: string;
+  addToVocab: string;
   view: string;
   reload: string;
   devTools: string;
@@ -89,6 +90,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: '{site}で検索',
     searchReadingGoogle: 'Googleで読みを検索',
     addToDictionary: '読み辞書に登録',
+    addToVocab: '単語帳に追加',
     view: '表示',
     reload: '再読み込み',
     devTools: '開発者ツール',
@@ -139,6 +141,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Search on {site}',
     searchReadingGoogle: 'Search reading on Google',
     addToDictionary: 'Add to reading dictionary',
+    addToVocab: 'Add to vocabulary list',
     view: 'View',
     reload: 'Reload',
     devTools: 'Developer Tools',
@@ -189,6 +192,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: '在{site}中搜索',
     searchReadingGoogle: '用 Google 搜索读音',
     addToDictionary: '添加到读音词典',
+    addToVocab: '添加到单词本',
     view: '视图',
     reload: '重新加载',
     devTools: '开发者工具',
@@ -239,6 +243,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: '在{site}中搜尋',
     searchReadingGoogle: '用 Google 搜尋讀音',
     addToDictionary: '加入讀音詞典',
+    addToVocab: '加入單字本',
     view: '檢視',
     reload: '重新載入',
     devTools: '開發者工具',
@@ -289,6 +294,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: '{site}에서 검색',
     searchReadingGoogle: 'Google에서 읽는 법 검색',
     addToDictionary: '읽기 사전에 등록',
+    addToVocab: '단어장에 추가',
     view: '보기',
     reload: '새로 고침',
     devTools: '개발자 도구',
@@ -339,6 +345,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Rechercher sur {site}',
     searchReadingGoogle: 'Rechercher la lecture sur Google',
     addToDictionary: 'Ajouter au dictionnaire de lecture',
+    addToVocab: 'Ajouter au carnet de vocabulaire',
     view: 'Affichage',
     reload: 'Recharger',
     devTools: 'Outils de développement',
@@ -389,6 +396,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Buscar en {site}',
     searchReadingGoogle: 'Buscar la lectura en Google',
     addToDictionary: 'Añadir al diccionario de lecturas',
+    addToVocab: 'Añadir a la lista de vocabulario',
     view: 'Ver',
     reload: 'Recargar',
     devTools: 'Herramientas de desarrollo',
@@ -439,6 +447,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Auf {site} suchen',
     searchReadingGoogle: 'Lesung bei Google suchen',
     addToDictionary: 'Zum Lesewörterbuch hinzufügen',
+    addToVocab: 'Zur Vokabelliste hinzufügen',
     view: 'Ansicht',
     reload: 'Neu laden',
     devTools: 'Entwicklertools',
@@ -489,6 +498,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Cerca su {site}',
     searchReadingGoogle: 'Cerca la lettura su Google',
     addToDictionary: 'Aggiungi al dizionario delle letture',
+    addToVocab: 'Aggiungi al vocabolario',
     view: 'Visualizza',
     reload: 'Ricarica',
     devTools: 'Strumenti per sviluppatori',
@@ -539,6 +549,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     searchOn: 'Pesquisar em {site}',
     searchReadingGoogle: 'Pesquisar leitura no Google',
     addToDictionary: 'Adicionar ao dicionário de leituras',
+    addToVocab: 'Adicionar à lista de vocabulário',
     view: 'Exibir',
     reload: 'Recarregar',
     devTools: 'Ferramentas do desenvolvedor',

@@ -11,7 +11,9 @@ import {
   Languages,
   ListMusic,
   Loader2,
+  BookMarked,
   Maximize2,
+  Mic,
   Minimize2,
   Moon,
   PanelLeftClose,
@@ -41,6 +43,12 @@ import {
   resolveTranslationCssFontFamily,
 } from '@shared/fonts';
 import { getLocalizedCharacterName } from '@shared/ttsEngineLocales';
+import {
+  computeTextDifficulty,
+  isFuriganaLevel,
+  needsFurigana,
+  type FuriganaLevel,
+} from '@shared/kanjiLevels';
 import type {
   AozoraDocument,
   CastCharacter,
@@ -49,6 +57,7 @@ import type {
   FontPresetId,
   FontSizeId,
   MorphemeToken,
+  PracticeMode,
   ReadingDisplayMode,
   ScriptLine,
   SleepTimerMode,
@@ -80,6 +89,8 @@ interface ScriptEditorProps {
   onSleepTimerChange: (mode: SleepTimerMode) => void;
   compactMode: boolean;
   onToggleCompactMode: () => void;
+  practiceMode: PracticeMode;
+  onPracticeModeChange: (mode: PracticeMode) => void;
   onUpdateLineReading: (lineId: string, customReading: string | undefined) => void;
   onUpdateLineTranslation: (lineId: string, lang: string, text: string) => void;
   onUpdateLineCharacter: (lineId: string, character: string) => void;
@@ -90,6 +101,8 @@ interface ScriptEditorProps {
   morphemeRevision?: number;
   onSaveToLibrary: () => void;
   onOpenHelp: () => void;
+  vocabCount: number;
+  onOpenVocab: () => void;
   onOpenExternalUrl?: (url: string) => void;
 }
 
@@ -159,6 +172,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   onSleepTimerChange,
   compactMode,
   onToggleCompactMode,
+  practiceMode,
+  onPracticeModeChange,
   onUpdateLineReading,
   onUpdateLineTranslation,
   onUpdateLineCharacter,
@@ -169,9 +184,13 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   morphemeRevision = 0,
   onSaveToLibrary,
   onOpenHelp,
+  vocabCount,
+  onOpenVocab,
   onOpenExternalUrl,
 }) => {
   const { locale, setLocale, t } = useI18n();
+  // 学習者向けの新しい文言は日本語と英語のみ。それ以外の言語では英語で表示する
+  const tl = (ja: string, en: string) => (locale === 'ja' ? ja : en);
   const [editingReadingId, setEditingReadingId] = useState<string | null>(null);
   const [readingDraft, setReadingDraft] = useState('');
   const [editingTranslationId, setEditingTranslationId] = useState<string | null>(null);
@@ -276,6 +295,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     () => new Map(characters.map((c) => [c.name, c])),
     [characters],
   );
+  // 作品の難しさの目安（漢字の割合・漢字のレベル・文の長さから計算）
+  const difficulty = React.useMemo(
+    () => (document ? computeTextDifficulty(document.lines) : null),
+    [document?.lines],
+  );
   const activeFindLineIndex =
     findOpen && matchedLineIndices.length > 0 ? matchedLineIndices[findCursor] : null;
 
@@ -336,8 +360,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   // （初回30行で先頭を即座に描画し、以降は60行ずつ解析＋毎チャンクUIへ描画・スクロール時間を譲る）
   useEffect(() => {
     const needMorphemes =
-      displaySettings.readingMode !== 'plain' &&
-      (displaySettings.showReadingText || displaySettings.writingMode === 'vertical');
+      (displaySettings.readingMode !== 'plain' &&
+        (displaySettings.showReadingText || displaySettings.writingMode === 'vertical')) ||
+      // マウスを乗せて読みを出すには、本文の単語分割が必要
+      (Boolean(displaySettings.showHoverReading) &&
+        (displaySettings.showDisplayText || displaySettings.writingMode === 'vertical'));
     if (!document || !needMorphemes) {
       setAnalyzingMorphemes(false);
       setMorphemeProgress(null);
@@ -414,6 +441,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     displaySettings.readingMode,
     displaySettings.showReadingText,
     displaySettings.writingMode,
+    displaySettings.showHoverReading,
+    displaySettings.showDisplayText,
     morphemeRevision,
   ]);
 
@@ -446,6 +475,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     [fontScale],
   );
   const rubyScale = displaySettings.rubyScale ?? 0.78;
+  const furiganaLevel: FuriganaLevel = isFuriganaLevel(displaySettings.furiganaLevel)
+    ? displaySettings.furiganaLevel
+    : 'all';
   const activeTheme: ThemeId = displaySettings.theme ?? 'default';
 
   const adjustFontScale = (delta: number) => {
@@ -775,6 +807,42 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               </span>
             </div>
           <div className="mt-0.5 flex items-center gap-3 text-xs text-slate-400">
+            {difficulty && (
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                  difficulty.level === 1
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : difficulty.level === 2
+                      ? 'bg-sky-500/15 text-sky-300'
+                      : difficulty.level === 3
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : 'bg-rose-500/15 text-rose-300'
+                }`}
+                title={tl(
+                  `難しさの目安 ${difficulty.score}/100
+漢字の割合: ${Math.round(difficulty.kanjiRatio * 100)}%
+小学校で習わない漢字: ${Math.round(difficulty.nonKyoikuRatio * 100)}%
+常用漢字以外: ${Math.round(difficulty.hyogaiRatio * 100)}%
+1文の平均: ${Math.round(difficulty.avgSentenceLength)}字
+漢字の種類: ${difficulty.uniqueKanji}字`,
+                  `Difficulty ${difficulty.score}/100
+Kanji: ${Math.round(difficulty.kanjiRatio * 100)}% of text
+Beyond elementary school: ${Math.round(difficulty.nonKyoikuRatio * 100)}%
+Non-Jōyō: ${Math.round(difficulty.hyogaiRatio * 100)}%
+Avg. sentence: ${Math.round(difficulty.avgSentenceLength)} chars
+Distinct kanji: ${difficulty.uniqueKanji}`,
+                )}
+              >
+                {
+                  [
+                    tl('やさしい', 'Easy'),
+                    tl('ふつう', 'Medium'),
+                    tl('むずかしい', 'Hard'),
+                    tl('とてもむずかしい', 'Very hard'),
+                  ][difficulty.level - 1]
+                }
+              </span>
+            )}
             <span>{t('editor.totalLines', { count: document.lines.length })}</span>
             {document.chapters.length > 0 && (
               <span>{t('editor.chaptersCount', { count: document.chapters.length })}</span>
@@ -874,6 +942,41 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               </button>
             </>
           )}
+
+          {/* リピーティング練習（読み上げのあとに、まねして声に出す間をあける） */}
+          <div
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
+              practiceMode !== 'off'
+                ? 'border-emerald-500/50 bg-emerald-500/15'
+                : 'border-slate-700 bg-slate-900'
+            }`}
+            title={tl(
+              '連続再生で1行読むごとに、同じ長さの「声に出してまねする間」をあけます',
+              'After each line, pause for as long as the line so you can repeat it aloud',
+            )}
+          >
+            <Mic
+              className={`h-3.5 w-3.5 shrink-0 ${practiceMode !== 'off' ? 'text-emerald-300' : 'text-slate-400'}`}
+            />
+            <select
+              value={practiceMode}
+              onChange={(e) => onPracticeModeChange(e.target.value as PracticeMode)}
+              className="bg-transparent text-[11px] font-semibold text-slate-200 focus:outline-none"
+            >
+              <option value="off" className="bg-slate-900">
+                {tl('練習：オフ', 'Practice: off')}
+              </option>
+              <option value="gap1" className="bg-slate-900">
+                {tl('リピーティング（1回ずつ）', 'Repeat after (×1)')}
+              </option>
+              <option value="gap2" className="bg-slate-900">
+                {tl('リピーティング（2回ずつ）', 'Repeat after (×2)')}
+              </option>
+              <option value="gap3" className="bg-slate-900">
+                {tl('リピーティング（3回ずつ）', 'Repeat after (×3)')}
+              </option>
+            </select>
+          </div>
 
           {/* 1行リピート（シャドーイング）＆ 作品内検索 (Ctrl+F) */}
           <button
@@ -989,6 +1092,20 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             </div>
           </div>
 
+          <button
+            type="button"
+            onClick={onOpenVocab}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-200"
+            title={tl('単語帳（Anki 用に書き出せます）', 'Vocabulary list (export for Anki)')}
+          >
+            <BookMarked className="h-3.5 w-3.5 text-emerald-400" />
+            {tl('単語帳', 'Vocab')}
+            {vocabCount > 0 && (
+              <span className="rounded-full bg-emerald-500/20 px-1.5 text-[10px] font-semibold text-emerald-300">
+                {vocabCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={onOpenHelp}
@@ -1195,6 +1312,30 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 </button>
               </div>
             )}
+            {displaySettings.readingMode === 'furigana' && (
+              <select
+                value={furiganaLevel}
+                onChange={(e) =>
+                  onDisplaySettingsChange({
+                    ...displaySettings,
+                    furiganaLevel: e.target.value as FuriganaLevel,
+                  })
+                }
+                className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-400 focus:outline-none"
+                title={tl(
+                  'ふりがなをつける漢字の範囲（難しい漢字だけにすると、漢字を読む練習になります）',
+                  'Which kanji get furigana (only difficult ones helps you practice reading)',
+                )}
+              >
+                <option value="all">{tl('ふりがな：すべての漢字', 'Furigana: all kanji')}</option>
+                <option value="non-kyoiku">
+                  {tl('ふりがな：小学校で習わない漢字だけ', 'Furigana: beyond elementary school')}
+                </option>
+                <option value="non-joyo">
+                  {tl('ふりがな：常用漢字以外だけ', 'Furigana: non-Jōyō kanji only')}
+                </option>
+              </select>
+            )}
             {analyzingMorphemes && (
               <span title={t('editor.analyzing')} className="inline-flex">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
@@ -1223,6 +1364,16 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             label={t('editor.layerTranslation')}
             active={displaySettings.showTranslation}
             onClick={() => toggleLayer('showTranslation')}
+          />
+          <TogglePill
+            label={tl('マウスで読み', 'Hover reading')}
+            active={Boolean(displaySettings.showHoverReading)}
+            onClick={() =>
+              onDisplaySettingsChange({
+                ...displaySettings,
+                showHoverReading: !displaySettings.showHoverReading,
+              })
+            }
           />
 
           {displaySettings.showTranslation && (
@@ -1432,6 +1583,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 return (
                   <p
                     key={line.id}
+                    data-line-index={line.index}
                     ref={(el) => {
                       lineRefs.current[line.index] = el;
                     }}
@@ -1454,20 +1606,16 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                               : 'text-slate-100/95 hover:bg-slate-800/60'
                     }`}
                   >
-                    {useFurigana && tokens
-                      ? tokens.map((tok, idx) =>
-                          tok.hasKanji && tok.hiragana && tok.hiragana !== tok.surface ? (
-                            <ruby key={`${idx}-${tok.surface}`}>
-                              {tok.surface}
-                              <rt>{tok.hiragana}</rt>
-                            </ruby>
-                          ) : (
-                            <React.Fragment key={`${idx}-${tok.surface}`}>
-                              {tok.surface}
-                            </React.Fragment>
-                          ),
-                        )
-                      : line.displayText}
+                    {tokens && (useFurigana || displaySettings.showHoverReading) ? (
+                      <RubyTokens
+                        tokens={tokens}
+                        furigana={useFurigana}
+                        furiganaLevel={furiganaLevel}
+                        hover={Boolean(displaySettings.showHoverReading)}
+                      />
+                    ) : (
+                      line.displayText
+                    )}
                   </p>
                 );
               })}
@@ -1612,6 +1760,7 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
     return (
       <div
         ref={(el) => registerLineRef(line.index, el)}
+        data-line-index={line.index}
         className={`aozora-script-card group rounded-xl border p-3.5 transition ${
           isPlaying
             ? 'border-indigo-500 bg-indigo-950/40 shadow-md shadow-indigo-950/40'
@@ -1715,7 +1864,11 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
                       : 'text-slate-100'
                 }`}
               >
-                {line.displayText}
+                {displaySettings.showHoverReading && effectiveTokens ? (
+                  <RubyTokens tokens={effectiveTokens} furigana={false} hover />
+                ) : (
+                  line.displayText
+                )}
               </p>
             )}
 
@@ -1777,6 +1930,11 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
                       </p>
                     ) : (
                       <MorphemeReadingView
+                        furiganaLevel={
+                          isFuriganaLevel(displaySettings.furiganaLevel)
+                            ? displaySettings.furiganaLevel
+                            : 'all'
+                        }
                         mode={displaySettings.readingMode}
                         tokens={effectiveTokens}
                         fallbackText={effectiveReading}
@@ -1895,7 +2053,8 @@ const MorphemeReadingView = React.memo<{
   tokens?: MorphemeToken[];
   fallbackText: string;
   fontSizePx: number;
-}>(({ mode, tokens, fallbackText, fontSizePx }) => {
+  furiganaLevel?: FuriganaLevel;
+}>(({ mode, tokens, fallbackText, fontSizePx, furiganaLevel = 'all' }) => {
   const { t } = useI18n();
   if (!tokens) {
     return (
@@ -1928,16 +2087,7 @@ const MorphemeReadingView = React.memo<{
         className="aozora-ruby-line aozora-ruby-furigana text-slate-200"
         style={{ fontSize: `${fontSizePx}px` }}
       >
-        {tokens.map((t, idx) =>
-          t.hasKanji && t.hiragana && t.hiragana !== t.surface ? (
-            <ruby key={`${idx}-${t.surface}`}>
-              {t.surface}
-              <rt>{t.hiragana}</rt>
-            </ruby>
-          ) : (
-            <React.Fragment key={`${idx}-${t.surface}`}>{t.surface}</React.Fragment>
-          ),
-        )}
+        <RubyTokens tokens={tokens} furigana furiganaLevel={furiganaLevel} hover />
       </p>
     );
   }
@@ -1959,6 +2109,52 @@ const MorphemeReadingView = React.memo<{
         ),
       )}
     </p>
+  );
+});
+
+/** その語に読みがある（漢字を含み、表記と読みが違う）か */
+function tokenHasReading(tok: MorphemeToken): boolean {
+  return tok.hasKanji && Boolean(tok.hiragana) && tok.hiragana !== tok.surface;
+}
+
+/**
+ * 形態素ごとに本文を描く。
+ * - furigana: ふりがなをつける（furiganaLevel で難しい漢字だけに絞れる）
+ * - hover: ふりがなをつけなかった語に、マウスを乗せると読みを出す
+ */
+const RubyTokens = React.memo<{
+  tokens: MorphemeToken[];
+  furigana: boolean;
+  furiganaLevel?: FuriganaLevel;
+  hover: boolean;
+}>(({ tokens, furigana, furiganaLevel = 'all', hover }) => {
+  const { locale } = useI18n();
+  return (
+    <>
+      {tokens.map((tok, idx) => {
+        const key = `${idx}-${tok.surface}`;
+        if (!tokenHasReading(tok)) {
+          return <React.Fragment key={key}>{tok.surface}</React.Fragment>;
+        }
+        if (furigana && needsFurigana(tok.surface, furiganaLevel)) {
+          return (
+            <ruby key={key}>
+              {tok.surface}
+              <rt>{tok.hiragana}</rt>
+            </ruby>
+          );
+        }
+        if (hover) {
+          const tip = locale === 'ja' || !tok.romaji ? tok.hiragana : `${tok.hiragana} · ${tok.romaji}`;
+          return (
+            <span key={key} className="aozora-hover-word" data-reading={tip}>
+              {tok.surface}
+            </span>
+          );
+        }
+        return <React.Fragment key={key}>{tok.surface}</React.Fragment>;
+      })}
+    </>
   );
 });
 

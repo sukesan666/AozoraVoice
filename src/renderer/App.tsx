@@ -26,12 +26,14 @@ import type {
   LibraryBookSummary,
   SaveAiSettingsRequest,
   SavedBookProject,
+  PracticeMode,
   ScriptLine,
   SleepTimerMode,
   SuggestedReadingEntry,
   TtsEngineStatus,
   TtsVoiceOption,
   TtsVoiceSettings,
+  VocabEntry,
 } from '@shared/types';
 import { AozoraBrowserModal } from './components/AozoraBrowserModal';
 import { ExportModal } from './components/ExportModal';
@@ -39,8 +41,10 @@ import { HelpModal } from './components/HelpModal';
 import { ScriptEditor } from './components/ScriptEditor';
 import { Sidebar } from './components/Sidebar';
 import { UnsavedConfirmModal } from './components/UnsavedConfirmModal';
+import { VocabModal } from './components/VocabModal';
 import { useI18n, type MessageKey } from './i18n';
 import { hasSpeakableText } from '@shared/speakable';
+import { extractSentenceContaining } from '@shared/sentence';
 
 type NoticePayload =
   | string
@@ -54,6 +58,58 @@ const ENGINE_URLS_KEY = 'aozora-voice:engine-urls';
 const DICTIONARY_STORAGE_KEY = 'aozora-voice:dictionary';
 const BOOK_DICTIONARIES_STORAGE_KEY = 'aozora-voice:book-dictionaries';
 const LAST_OPENED_BOOK_KEY = 'aozora-voice:last-opened-book';
+const PRACTICE_MODE_KEY = 'aozora-voice:practice-mode';
+const VOCAB_STORAGE_KEY = 'aozora-voice:vocab';
+
+function loadVocab(): VocabEntry[] {
+  try {
+    const raw = localStorage.getItem(VOCAB_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const str = (v: unknown) => (typeof v === 'string' ? v : '');
+    return parsed
+      .filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) && typeof item === 'object' && typeof item.id === 'string' && typeof item.surface === 'string',
+      )
+      .map((item) => ({
+        id: str(item.id),
+        surface: str(item.surface),
+        reading: str(item.reading),
+        meaning: str(item.meaning),
+        sentence: str(item.sentence),
+        sentenceSpeech: str(item.sentenceSpeech),
+        ...(typeof item.translation === 'string' && item.translation
+          ? { translation: item.translation }
+          : {}),
+        bookTitle: str(item.bookTitle),
+        bookAuthor: str(item.bookAuthor),
+        addedAt: str(item.addedAt),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/** 選択範囲が本文のどの行にあるか（行の要素に付けた data-line-index から調べる） */
+function findSelectedLineIndex(): number | null {
+  const node = window.getSelection()?.anchorNode ?? null;
+  const el = node ? (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement) : null;
+  const holder = el?.closest('[data-line-index]');
+  const raw = holder?.getAttribute('data-line-index');
+  const index = raw ? Number(raw) : NaN;
+  return Number.isInteger(index) ? index : null;
+}
+
+function loadPracticeMode(): PracticeMode {
+  try {
+    const raw = localStorage.getItem(PRACTICE_MODE_KEY);
+    return raw === 'gap1' || raw === 'gap2' || raw === 'gap3' ? raw : 'off';
+  } catch {
+    return 'off';
+  }
+}
 
 type LastOpenedBook =
   | { kind: 'library'; id: string }
@@ -462,6 +518,32 @@ export default function App() {
   // ミニプレイヤー（コンパクト表示）
   const [compactMode, setCompactMode] = useState(false);
 
+  // 学習者向けの単語帳
+  const [vocab, setVocab] = useState<VocabEntry[]>(loadVocab);
+  const [vocabModalOpen, setVocabModalOpen] = useState(false);
+  const vocabRef = useRef<VocabEntry[]>(vocab);
+  vocabRef.current = vocab;
+  useEffect(() => {
+    try {
+      localStorage.setItem(VOCAB_STORAGE_KEY, JSON.stringify(vocab));
+    } catch {
+      // 無視
+    }
+  }, [vocab]);
+
+  // リピーティング練習モード（読み上げのあとに、まねして声に出す間をあける）
+  const [practiceMode, setPracticeModeState] = useState<PracticeMode>(loadPracticeMode);
+  const practiceModeRef = useRef<PracticeMode>(practiceMode);
+  practiceModeRef.current = practiceMode;
+  const handlePracticeModeChange = useCallback((mode: PracticeMode) => {
+    setPracticeModeState(mode);
+    try {
+      localStorage.setItem(PRACTICE_MODE_KEY, mode);
+    } catch {
+      // 無視
+    }
+  }, []);
+
   // 右クリック「読み辞書に登録」で選んだ語（nonce は同じ語を続けて選んだときも反応させるため）
   const [dictPrefill, setDictPrefill] = useState<{ text: string; nonce: number } | null>(null);
   const dictPrefillNonceRef = useRef(0);
@@ -503,6 +585,9 @@ export default function App() {
   // 「間」の待ち時間のあとに続けて再生するかどうか（1行だけのリピートでは false）
   const pendingContinuousRef = useRef(true);
   const pausedContinuousRef = useRef(true);
+  // リピーティング練習で、その行を何回目に読むか（一時停止をはさんでも数え直さない）
+  const pendingPassRef = useRef(1);
+  const pausedPassRef = useRef(1);
   // スリープタイマー用 Ref（非同期の再生ループから参照する）
   const sleepDeadlineRef = useRef<number | null>(null);
   const sleepChapterIndexRef = useRef<number | null>(null);
@@ -1171,7 +1256,7 @@ export default function App() {
   );
 
   const playLineCore = useCallback(
-    async (index: number, continuous: boolean, sessionId: number) => {
+    async (index: number, continuous: boolean, sessionId: number, pass = 1) => {
       const doc = documentRef.current;
       if (!doc || index < 0 || index >= doc.lines.length) {
         if (sessionId === playSessionRef.current) {
@@ -1226,11 +1311,13 @@ export default function App() {
           if (pauseRequested) {
             pausedNextIndexRef.current = index + 1;
             pausedContinuousRef.current = true;
+            pausedPassRef.current = 1;
             setIsPaused(true);
             return;
           }
           pendingNextIndexRef.current = index + 1;
           pendingContinuousRef.current = true;
+          pendingPassRef.current = 1;
           pauseTimerRef.current = window.setTimeout(() => {
             pauseTimerRef.current = null;
             pendingNextIndexRef.current = null;
@@ -1262,6 +1349,7 @@ export default function App() {
             const repeatDelay = Math.max(400, voiceSettingsRef.current.pauseSentenceMs);
             pendingNextIndexRef.current = index;
             pendingContinuousRef.current = continuous;
+            pendingPassRef.current = 1;
             pauseTimerRef.current = window.setTimeout(() => {
               pauseTimerRef.current = null;
               pendingNextIndexRef.current = null;
@@ -1284,8 +1372,40 @@ export default function App() {
                 ? settings.pauseParagraphMs
                 : settings.pauseSentenceMs;
 
+          // リピーティング練習: 読み上げと同じ長さの間をあけ、指定回数だけ同じ行を読む
+          const practice = practiceModeRef.current;
+          if (practice !== 'off') {
+            const repeats = practice === 'gap3' ? 3 : practice === 'gap2' ? 2 : 1;
+            const spokenMs = Number.isFinite(audio.duration) ? audio.duration * 1000 : 0;
+            // 声に出す時間は「読み上げの長さ＋少しの余裕」。短すぎる行でも最低1秒はあける
+            const practiceGapMs = Math.max(1000, Math.round(spokenMs * 1.1) + 300);
+            if (pass < repeats) {
+              pendingNextIndexRef.current = index;
+              pendingContinuousRef.current = true;
+              pendingPassRef.current = pass + 1;
+              pauseTimerRef.current = window.setTimeout(() => {
+                pauseTimerRef.current = null;
+                pendingNextIndexRef.current = null;
+                if (sessionId !== playSessionRef.current) return;
+                void playLineCore(index, true, sessionId, pass + 1);
+              }, practiceGapMs);
+              return;
+            }
+            pendingNextIndexRef.current = index + 1;
+            pendingContinuousRef.current = true;
+            pendingPassRef.current = 1;
+            pauseTimerRef.current = window.setTimeout(() => {
+              pauseTimerRef.current = null;
+              pendingNextIndexRef.current = null;
+              if (sessionId !== playSessionRef.current) return;
+              void playLineCore(index + 1, true, sessionId);
+            }, Math.max(pauseMs, practiceGapMs));
+            return;
+          }
+
           pendingNextIndexRef.current = index + 1;
           pendingContinuousRef.current = true;
+          pendingPassRef.current = 1;
           pauseTimerRef.current = window.setTimeout(() => {
             pauseTimerRef.current = null;
             pendingNextIndexRef.current = null;
@@ -1356,6 +1476,7 @@ export default function App() {
       pauseTimerRef.current = null;
       pausedNextIndexRef.current = pendingNextIndexRef.current;
       pausedContinuousRef.current = pendingContinuousRef.current;
+      pausedPassRef.current = pendingPassRef.current;
       pendingNextIndexRef.current = null;
       setIsPaused(true);
       return;
@@ -1366,7 +1487,12 @@ export default function App() {
       const nextIndex = pausedNextIndexRef.current;
       pausedNextIndexRef.current = null;
       setIsPaused(false);
-      void playLineCore(nextIndex, pausedContinuousRef.current, playSessionRef.current);
+      void playLineCore(
+        nextIndex,
+        pausedContinuousRef.current,
+        playSessionRef.current,
+        pausedPassRef.current,
+      );
       return;
     }
 
@@ -1485,6 +1611,159 @@ export default function App() {
       off?.();
     };
   }, [handlePlaySingleLine, handleStartContinuous, handleTogglePause]);
+
+  // ===== 単語帳（学習者向け） =====
+
+  /** 原文を読み上げるときのテキスト（辞書の読みを反映）。読み上げと同じ作り方にする */
+  const buildOriginalSpeechText = useCallback(
+    (line: ScriptLine) =>
+      applyPreparedDictionaryKeepingRuby(
+        line.customReadingText ?? line.readingText,
+        prepareDictionary(dictionaryRef.current),
+        line.rubyHints,
+        line.displayText,
+      ),
+    [],
+  );
+
+  // 本文の右クリック「単語帳に追加」: 選んだ語・読み・その語が出てきた文を保存する
+  useEffect(() => {
+    const off = window.aozoraApi?.onAddToVocabRequest?.((text) => {
+      const surface = text.trim();
+      const doc = documentRef.current;
+      if (!surface || !doc) return;
+      const lineIndex = findSelectedLineIndex();
+      const line = lineIndex !== null ? doc.lines[lineIndex] : undefined;
+      void (async () => {
+        // 読み: 辞書に登録があればそれを、なければ単語分割の結果をつなげる
+        let reading = dictionaryRef.current.find((d) => d.surface === surface)?.reading ?? '';
+        if (!reading) {
+          try {
+            const analyzed = await window.aozoraApi.analyzeMorphemesBatch([surface]);
+            const tokens = Object.prototype.hasOwnProperty.call(analyzed, surface)
+              ? analyzed[surface]
+              : undefined;
+            reading = tokens?.map((t) => t.hiragana || t.surface).join('') ?? '';
+          } catch {
+            // 読みは空のまま（単語帳で手で書ける）
+          }
+        }
+        // 例文は、行（段落）の中から語を含む1文だけを取り出す。
+        // 1文を切り出した場合は、読み上げ用テキストもその文にする（行全体の読みとは対応が取れないため）
+        const fullText = line?.displayText ?? '';
+        const sentence = extractSentenceContaining(fullText, surface);
+        const entry: VocabEntry = {
+          id: `vocab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          surface,
+          reading: reading === surface ? '' : reading,
+          meaning: '',
+          sentence,
+          sentenceSpeech: line ? (sentence === fullText ? buildOriginalSpeechText(line) : sentence) : '',
+          // 翻訳は行全体の訳なので、行をまるごと例文にしたときだけ付ける
+          ...(sentence === fullText && line?.translations?.[translationLangRef.current]
+            ? { translation: line.translations[translationLangRef.current] }
+            : {}),
+          bookTitle: doc.title,
+          bookAuthor: doc.author,
+          addedAt: new Date().toISOString(),
+        };
+        // 同じ文の同じ語は二重に入れない
+        const added = !vocabRef.current.some(
+          (e) => e.surface === entry.surface && e.sentence === entry.sentence,
+        );
+        if (added) {
+          vocabRef.current = [entry, ...vocabRef.current];
+          setVocab((prev) => [entry, ...prev]);
+        }
+        setInfoMessage(
+          localeRef.current === 'ja'
+            ? added
+              ? `単語帳に「${surface}」を追加しました`
+              : `「${surface}」はこの文ですでに単語帳にあります`
+            : added
+              ? `Added "${surface}" to the vocabulary list`
+              : `"${surface}" from this sentence is already in the list`,
+        );
+      })();
+    });
+    return () => {
+      off?.();
+    };
+  }, [buildOriginalSpeechText]);
+
+  const vocabAudioRef = useRef<HTMLAudioElement | null>(null);
+  const handlePlayVocabSentence = useCallback(
+    async (entry: VocabEntry) => {
+      const text = (entry.sentenceSpeech || entry.sentence).trim();
+      if (!text || !hasSpeakableText(text)) return;
+      stopPlayback();
+      vocabAudioRef.current?.pause();
+      const settings = voiceSettingsRef.current;
+      try {
+        const res = await window.aozoraApi.synthesizeSpeech({
+          engine: settings.engine,
+          baseUrl: engineUrlsRef.current[settings.engine],
+          text,
+          voiceId: settings.voiceId,
+          speedScale: settings.speedScale,
+          pitchScale: settings.pitchScale,
+          intonationScale: settings.intonationScale,
+          volumeScale: settings.volumeScale,
+          styleWeight: settings.styleWeight,
+        });
+        const url = base64ToBlobUrl(res.audioBase64, res.mimeType);
+        const audio = new Audio(url);
+        vocabAudioRef.current = audio;
+        const release = () => URL.revokeObjectURL(url);
+        audio.onended = release;
+        audio.onerror = release;
+        await audio.play();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : { key: 'notice.audioPlayError' });
+      }
+    },
+    [stopPlayback],
+  );
+
+  const handleExportVocabAnki = useCallback(
+    async (withAudio: boolean): Promise<string | null> => {
+      const dir = await window.aozoraApi.selectOutputDirectory();
+      if (!dir) return null;
+      const settings = voiceSettingsRef.current;
+      try {
+        const res = await window.aozoraApi.exportVocabAnki({
+          entries: vocab,
+          outputDir: dir,
+          audio: withAudio
+            ? {
+                engine: settings.engine,
+                baseUrl: engineUrlsRef.current[settings.engine],
+                voiceId: settings.voiceId,
+                speedScale: settings.speedScale,
+                pitchScale: settings.pitchScale,
+                intonationScale: settings.intonationScale,
+                volumeScale: settings.volumeScale,
+                styleWeight: settings.styleWeight,
+              }
+            : null,
+        });
+        const isJa = localeRef.current === 'ja';
+        const failedNote =
+          res.audioFailed > 0
+            ? isJa
+              ? `（音声 ${res.audioFailed}件は作れませんでした）`
+              : ` (${res.audioFailed} audio files failed)`
+            : '';
+        return isJa
+          ? `書き出しました: ${res.tsvFile}${withAudio ? ` ・ 音声 ${res.audioCount}件` : ''}${failedNote}`
+          : `Exported: ${res.tsvFile}${withAudio ? ` · ${res.audioCount} audio files` : ''}${failedNote}`;
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : { key: 'notice.saveFailed' });
+        return null;
+      }
+    },
+    [vocab],
+  );
 
   // Phase 3 & 4 ハンドラ
   const handleSaveAiSettings = async (req: SaveAiSettingsRequest): Promise<boolean> => {
@@ -2201,6 +2480,8 @@ export default function App() {
           onStartContinuous={handleStartContinuous}
           onTogglePause={handleTogglePause}
           onStop={stopPlayback}
+          practiceMode={practiceMode}
+          onPracticeModeChange={handlePracticeModeChange}
           sleepTimerMode={sleepTimerMode}
           sleepRemainingSec={sleepRemainingSec}
           onSleepTimerChange={handleSleepTimerChange}
@@ -2216,6 +2497,8 @@ export default function App() {
           morphemeRevision={morphemeRevision}
           onSaveToLibrary={() => void saveCurrentToLibrary()}
           onOpenHelp={() => setHelpModalOpen(true)}
+          vocabCount={vocab.length}
+          onOpenVocab={() => setVocabModalOpen(true)}
           onOpenExternalUrl={(url) => void window.aozoraApi.openExternalUrl(url)}
         />
       </div>
@@ -2225,6 +2508,19 @@ export default function App() {
         onClose={() => setBrowserModalOpen(false)}
         onSelectUrl={handleLoadUrl}
         loadingDoc={loadingDoc}
+      />
+
+      <VocabModal
+        open={vocabModalOpen}
+        onClose={() => setVocabModalOpen(false)}
+        entries={vocab}
+        onUpdateEntry={(id, patch) =>
+          setVocab((prev) => prev.map((e) => (e.id === id ? { ...e, ...patch } : e)))
+        }
+        onRemoveEntry={(id) => setVocab((prev) => prev.filter((e) => e.id !== id))}
+        onClearAll={() => setVocab([])}
+        onPlaySentence={handlePlayVocabSentence}
+        onExportAnki={handleExportVocabAnki}
       />
 
       <HelpModal
