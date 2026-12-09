@@ -131,6 +131,7 @@ const api: AozoraApi = {
     };
   },
   setMediaKeysActive: (active: boolean) => ipcRenderer.send('app:setMediaKeysActive', active),
+  showSearchMenu: (text: string) => ipcRenderer.send('app:showSearchMenu', text),
   onAddToDictionaryRequest: (listener) => {
     const handler = (_ipcEvent: Electron.IpcRendererEvent, text: unknown) => {
       if (typeof text === 'string' && text.trim()) listener(text);

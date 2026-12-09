@@ -216,6 +216,64 @@ function applyZoomPercent(nextPercent: number) {
   setupApplicationMenu();
 }
 
+/**
+ * 語句を辞書サイトで調べるメニュー項目（本文の右クリックと、辞書タブの検索ボタンで共用）。
+ * searchText は改行・連続空白をまとめ、長さを制限してから渡す。
+ */
+function buildDictionarySearchMenuItems(searchText: string): MenuItemConstructorOptions[] {
+  const m = MENU_MESSAGES[currentLocale] ?? MENU_MESSAGES.ja;
+  const q = encodeURIComponent(searchText);
+  const isJa = currentLocale === 'ja';
+  const openSearch = (url: string) => {
+    void shell.openExternal(url).catch(() => undefined);
+  };
+  return [
+    {
+      label: m.searchOn.replace('{site}', isJa ? 'コトバンク' : 'Kotobank'),
+      click: () => openSearch(`https://kotobank.jp/search?q=${q}`),
+    },
+    {
+      label: m.searchOn.replace('{site}', 'Weblio'),
+      click: () => openSearch(`https://www.weblio.jp/content/${q}`),
+    },
+    {
+      label: m.searchOn.replace('{site}', isJa ? '漢字ペディア' : 'Kanjipedia'),
+      click: () => openSearch(`https://www.kanjipedia.jp/search?k=${q}&kt=1&sk=leftHand`),
+    },
+    {
+      // 漢字辞典オンラインは検索結果を直接開くアドレスがないため、Google でこのサイト内を検索する
+      label: m.searchOn.replace('{site}', isJa ? '漢字辞典オンライン' : 'Kanji Jiten Online'),
+      click: () =>
+        openSearch(
+          `https://www.google.com/search?q=${encodeURIComponent(`${searchText} site:kanji.jitenon.jp`)}`,
+        ),
+    },
+    {
+      label: m.searchOn.replace('{site}', 'Wikipedia'),
+      click: () => openSearch(`https://ja.wikipedia.org/w/index.php?search=${q}`),
+    },
+    {
+      label: m.searchOn.replace('{site}', isJa ? 'OJAD（アクセント）' : 'OJAD (accent)'),
+      click: () => openSearch(`https://www.gavo.t.u-tokyo.ac.jp/ojad/search/index/word:${q}`),
+    },
+    {
+      label: m.searchOn.replace('{site}', 'Jisho.org'),
+      click: () => openSearch(`https://jisho.org/search/${q}`),
+    },
+    {
+      label: m.searchReadingGoogle,
+      click: () =>
+        openSearch(
+          `https://www.google.com/search?q=${encodeURIComponent(`${searchText} 読み`)}`,
+        ),
+    },
+  ];
+}
+
+function normalizeSearchText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 100);
+}
+
 function createWindow() {
   // 新しいウィンドウは新しいセッション: 前のウィンドウの終了まわりの状態を引き継がない
   // （macOS ではウィンドウを作り直すため、isForceClosing が残ると未保存ガードが無効化されたままになる）
@@ -376,13 +434,8 @@ function createWindow() {
 
     // 本文の語を選んだときは、辞書サイトで意味・読みを調べられるようにする
     // （改行や連続する空白は1つにまとめ、長すぎる選択は先頭だけを使う）
-    const searchText = params.selectionText.replace(/\s+/g, ' ').trim().slice(0, 100);
+    const searchText = normalizeSearchText(params.selectionText);
     if (!params.isEditable && searchText.length > 0) {
-      const q = encodeURIComponent(searchText);
-      const isJa = currentLocale === 'ja';
-      const openSearch = (url: string) => {
-        void shell.openExternal(url).catch(() => undefined);
-      };
       template.push(
         { type: 'separator' },
         {
@@ -395,45 +448,7 @@ function createWindow() {
           },
         },
         { type: 'separator' },
-        {
-          label: m.searchOn.replace('{site}', isJa ? 'コトバンク' : 'Kotobank'),
-          click: () => openSearch(`https://kotobank.jp/search?q=${q}`),
-        },
-        {
-          label: m.searchOn.replace('{site}', 'Weblio'),
-          click: () => openSearch(`https://www.weblio.jp/content/${q}`),
-        },
-        {
-          label: m.searchOn.replace('{site}', isJa ? '漢字ペディア' : 'Kanjipedia'),
-          click: () => openSearch(`https://www.kanjipedia.jp/search?k=${q}&kt=1&sk=leftHand`),
-        },
-        {
-          // 漢字辞典オンラインは検索結果を直接開くアドレスがないため、Google でこのサイト内を検索する
-          label: m.searchOn.replace('{site}', isJa ? '漢字辞典オンライン' : 'Kanji Jiten Online'),
-          click: () =>
-            openSearch(
-              `https://www.google.com/search?q=${encodeURIComponent(`${searchText} site:kanji.jitenon.jp`)}`,
-            ),
-        },
-        {
-          label: m.searchOn.replace('{site}', 'Wikipedia'),
-          click: () => openSearch(`https://ja.wikipedia.org/w/index.php?search=${q}`),
-        },
-        {
-          label: m.searchOn.replace('{site}', isJa ? 'OJAD（アクセント）' : 'OJAD (accent)'),
-          click: () => openSearch(`https://www.gavo.t.u-tokyo.ac.jp/ojad/search/index/word:${q}`),
-        },
-        {
-          label: m.searchOn.replace('{site}', 'Jisho.org'),
-          click: () => openSearch(`https://jisho.org/search/${q}`),
-        },
-        {
-          label: m.searchReadingGoogle,
-          click: () =>
-            openSearch(
-              `https://www.google.com/search?q=${encodeURIComponent(`${searchText} 読み`)}`,
-            ),
-        },
+        ...buildDictionarySearchMenuItems(searchText),
       );
     }
 
@@ -844,6 +859,15 @@ function registerIpcHandlers() {
   ipcMain.on('app:unsavedState', (_event, payload: { hasUnsaved: boolean; title?: string }) => {
     hasUnsavedChanges = Boolean(payload?.hasUnsaved);
     unsavedDocTitle = payload?.title ?? '';
+  });
+
+  // 辞書タブの検索ボタン: 右クリックと同じ検索先をマウス位置にメニューで出す
+  ipcMain.on('app:showSearchMenu', (event, text: unknown) => {
+    if (typeof text !== 'string') return;
+    const searchText = normalizeSearchText(text);
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!searchText || !win) return;
+    Menu.buildFromTemplate(buildDictionarySearchMenuItems(searchText)).popup({ window: win });
   });
 
   ipcMain.on('app:setMediaKeysActive', (_event, active: unknown) => {

@@ -205,11 +205,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onLoadUrl(urlInput.trim());
   };
 
-  const openGoogleReadingSearch = (word: string) => {
+  // 本文の右クリックと同じ検索先（コトバンク・漢字ペディア・Google など）をメニューで選べるようにする
+  const openDictionarySearchMenu = (word: string) => {
     const q = word.trim();
     if (!q) return;
+    if (window.aozoraApi?.showSearchMenu) {
+      window.aozoraApi.showSearchMenu(q);
+      return;
+    }
     onOpenExternalUrl(`https://www.google.com/search?q=${encodeURIComponent(`${q} 読み方`)}`);
   };
+  const searchMenuTitle =
+    locale === 'ja' ? '辞書サイトで調べる（検索先を選べます）' : 'Look up (choose a site)';
 
   const handleDictSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -911,16 +918,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   disabled={!dictSurface.trim()}
-                  onClick={() => openGoogleReadingSearch(dictSurface)}
+                  onClick={() => openDictionarySearchMenu(dictSurface)}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-indigo-500/60 hover:bg-slate-800 disabled:opacity-40"
-                  title={
-                    locale === 'ja'
-                      ? '入力した語句の読み方をGoogleで検索'
-                      : 'Search reading on Google'
-                  }
+                  title={searchMenuTitle}
                 >
                   <Search className="h-3.5 w-3.5 text-sky-400" />
-                  <span>{locale === 'ja' ? '検索' : 'Google'}</span>
+                  <span>{locale === 'ja' ? '検索' : 'Search'}</span>
                 </button>
               </div>
               <input
@@ -1078,9 +1081,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => openGoogleReadingSearch(s.surface)}
+                            onClick={() => openDictionarySearchMenu(s.surface)}
                             className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-sky-300"
-                            title={locale === 'ja' ? 'Googleで読み方を確認' : 'Verify on Google'}
+                            title={searchMenuTitle}
                           >
                             <Search className="h-3 w-3" />
                           </button>
@@ -1233,9 +1236,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => openGoogleReadingSearch(entry.surface)}
+                        onClick={() => openDictionarySearchMenu(entry.surface)}
                         className="text-slate-500 hover:text-sky-300"
-                        title={locale === 'ja' ? 'Googleで読み方を検索' : 'Search reading on Google'}
+                        title={searchMenuTitle}
                       >
                         <Search className="h-3.5 w-3.5" />
                       </button>

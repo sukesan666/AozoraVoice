@@ -561,6 +561,8 @@ export interface AozoraApi {
   onMediaKey: (listener: (action: MediaKeyAction) => void) => () => void;
   /** 本文の右クリック「読み辞書に登録」で選んだ語を受け取る */
   onAddToDictionaryRequest: (listener: (text: string) => void) => () => void;
+  /** 語句を調べる検索先メニュー（右クリックと同じもの）をマウス位置に出す */
+  showSearchMenu: (text: string) => void;
   /** 読み上げ中だけメディアキーを使う（それ以外は他のアプリに譲る） */
   setMediaKeysActive: (active: boolean) => void;
   listSystemFonts: () => Promise<string[]>;
