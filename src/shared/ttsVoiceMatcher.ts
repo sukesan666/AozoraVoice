@@ -3,7 +3,7 @@ import type { TtsVoiceOption } from './types';
 
 export function normalizeLangCode(lang: string): string {
   const lower = (lang || 'ja').trim().toLowerCase().replace(/_/g, '-');
-  if (lower === 'zh-tw' || lower === 'zh-hant' || lower === 'zh-hk') return 'zh-tw';
+  if (/^zh-(tw|hk|mo|hant)(-|$)/.test(lower)) return 'zh-tw';
   if (lower.startsWith('zh')) return 'zh';
   if (lower.startsWith('en')) return 'en';
   if (lower.startsWith('ja')) return 'ja';
@@ -100,7 +100,7 @@ function edgeVoiceMatchesLang(voiceId: string, normLang: string): boolean {
   const lower = voiceId.toLowerCase();
   const prefixes = EDGE_LOCALE_PREFIX_BY_LANG[normLang];
   if (!prefixes) return false;
-  if (normLang === 'zh' && lower.startsWith('zh-tw-')) return false;
+  if (normLang === 'zh' && (lower.startsWith('zh-tw-') || lower.startsWith('zh-hk-'))) return false;
   return prefixes.some((p) => lower.startsWith(p));
 }
 

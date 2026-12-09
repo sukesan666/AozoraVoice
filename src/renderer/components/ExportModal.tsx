@@ -115,6 +115,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // 別の作品に切り替えたら、章の選択を「すべて書き出す」に戻す
   useEffect(() => {
     setExcludedChapters(new Set());
+    // 前の作品の書き出し結果・進捗が残らないようにする
+    setResult(null);
+    setBookResult(null);
+    setProgress(null);
+    setError(null);
   }, [document.id]);
 
   useEffect(() => {
@@ -221,7 +226,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         normalizeLoudness,
         exportSrt,
         srtIncludeSpeaker,
-        srtMaxCharsPerLine,
+        // 入力欄の範囲（10〜60文字）を超えた値は範囲内に収める
+        srtMaxCharsPerLine: Math.min(60, Math.max(10, Math.round(srtMaxCharsPerLine) || 24)),
         srtMode,
         translationLang,
         exportCredits,

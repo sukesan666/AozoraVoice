@@ -79,7 +79,7 @@ interface SidebarProps {
   onLoadLocalFile: () => void;
   onLoadDemo: () => void;
   loadingDoc: boolean;
-  onInstallAivisHubModel: (input: string) => Promise<void>;
+  onInstallAivisHubModel: (input: string) => Promise<boolean>;
   onInstallAivisLocalModel: () => Promise<void>;
   installingAivisModel: boolean;
   onOpenExternalUrl: (url: string) => void;
@@ -277,8 +277,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleAivisHubSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!aivisHubInput.trim()) return;
-    await onInstallAivisHubModel(aivisHubInput.trim());
-    setAivisHubInput('');
+    const installed = await onInstallAivisHubModel(aivisHubInput.trim());
+    // 失敗したときは入力を残して、直してやり直せるようにする
+    if (installed) setAivisHubInput('');
   };
 
   return (
@@ -1344,6 +1345,8 @@ const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngin
       onEngineChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Install failed');
+      // 失敗後もエンジンの状態を最新にする
+      void window.aozoraApi.getMorphemeEnginesStatus?.().then(setStatus).catch(() => {});
     } finally {
       setDownloading(false);
       setProgress(null);

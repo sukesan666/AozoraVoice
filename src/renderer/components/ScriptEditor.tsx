@@ -213,6 +213,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   // Ctrl+F / Cmd+F で作品内検索を開く
   useEffect(() => {
     const onFindShortcut = (e: KeyboardEvent) => {
+      // 作品一覧・書き出しなどの画面を開いている間は、後ろの検索バーを開かない
+      if (window.document.querySelector('[data-modal="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         if (!document) return;
         e.preventDefault();
@@ -221,7 +223,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
           findInputRef.current?.focus();
           findInputRef.current?.select();
         }, 10);
-      } else if (e.key === 'Escape' && findOpen) {
+      } else if (e.key === 'Escape' && findOpen && !e.isComposing) {
         setFindOpen(false);
       }
     };
@@ -1119,7 +1121,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              // 日本語入力の変換を確定するための Enter では、次の一致へ移動しない
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 jumpToFindMatch(e.shiftKey ? -1 : 1);
               }

@@ -93,8 +93,17 @@ function loadEngineUrls(): Record<TtsEngineId, string> {
   try {
     const raw = localStorage.getItem(ENGINE_URLS_KEY);
     if (!raw) return { ...DEFAULT_ENGINE_URLS };
-    const parsed = JSON.parse(raw) as Partial<Record<TtsEngineId, string>>;
-    return { ...DEFAULT_ENGINE_URLS, ...parsed };
+    const parsed = JSON.parse(raw) as unknown;
+    const merged: Record<TtsEngineId, string> = { ...DEFAULT_ENGINE_URLS };
+    if (parsed && typeof parsed === 'object') {
+      // 文字列以外（null など）が保存されていた場合は既定のURLを使う
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (VALID_ENGINE_IDS.has(key) && typeof value === 'string') {
+          merged[key as TtsEngineId] = value;
+        }
+      }
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_ENGINE_URLS };
   }
@@ -202,7 +211,7 @@ function loadBookDictionaryForDoc(doc: DocStorageTarget): DictionaryEntry[] {
 function saveBookDictionaryForDoc(doc: DocStorageTarget, entries: DictionaryEntry[]) {
   try {
     const raw = localStorage.getItem(BOOK_DICTIONARIES_STORAGE_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, DictionaryEntry[]>) : {};
+    const map = readObjectMap<DictionaryEntry[]>(raw);
     for (const key of getDocStorageKeys(doc)) {
       if (entries.length > 0) {
         map[key] = entries;
@@ -227,6 +236,20 @@ function mergeTwoLayerDictionaries(
   return [...bookDict, ...globalDict.filter((e) => !bookSurfaces.has(e.surface))];
 }
 
+/** 保存されたJSONが壊れていても（null や配列など）、空の入れ物から保存し直せるようにする */
+function readObjectMap<T>(raw: string | null): Record<string, T> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, T>;
+    }
+  } catch {
+    // 壊れている場合は作り直す
+  }
+  return {};
+}
+
 function loadBookmarkForDoc(doc: DocStorageTarget): number | null {
   try {
     const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
@@ -245,7 +268,7 @@ function loadBookmarkForDoc(doc: DocStorageTarget): number | null {
 function saveBookmarkForDoc(doc: DocStorageTarget, lineIndex: number) {
   try {
     const raw = localStorage.getItem(BOOKMARKS_STORAGE_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    const map = readObjectMap<number>(raw);
     for (const key of getDocStorageKeys(doc)) {
       map[key] = lineIndex;
     }
@@ -285,7 +308,27 @@ function loadDisplaySettings(): DisplaySettings {
   try {
     const raw = localStorage.getItem(DISPLAY_SETTINGS_KEY);
     if (!raw) return DEFAULT_DISPLAY_SETTINGS;
-    return { ...DEFAULT_DISPLAY_SETTINGS, ...(JSON.parse(raw) as Partial<DisplaySettings>) };
+    const parsed = JSON.parse(raw) as unknown;
+    const merged: DisplaySettings = { ...DEFAULT_DISPLAY_SETTINGS };
+    if (parsed && typeof parsed === 'object') {
+      // 既定値と同じ種類（文字・真偽値）の値だけを使う。壊れた値で画面が真っ白になるのを防ぐ
+      const target = merged as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        const def = target[key];
+        if (def === undefined) {
+          if (
+            typeof value === 'string' ||
+            typeof value === 'boolean' ||
+            (typeof value === 'number' && Number.isFinite(value))
+          ) {
+            target[key] = value;
+          }
+        } else if (typeof value === typeof def) {
+          target[key] = value;
+        }
+      }
+    }
+    return merged;
   } catch {
     return DEFAULT_DISPLAY_SETTINGS;
   }
@@ -418,6 +461,9 @@ export default function App() {
   const pauseTimerRef = useRef<number | null>(null);
   const pendingNextIndexRef = useRef<number | null>(null);
   const pausedNextIndexRef = useRef<number | null>(null);
+  // 「間」の待ち時間のあとに続けて再生するかどうか（1行だけのリピートでは false）
+  const pendingContinuousRef = useRef(true);
+  const pausedContinuousRef = useRef(true);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightAudioRef = useRef<Map<string, Promise<string>>>(new Map());
   const MAX_AUDIO_CACHE_SIZE = 150;
@@ -447,6 +493,7 @@ export default function App() {
   const translationLangRef = useRef<string>(displaySettings.translationLang);
   const charactersRef = useRef<CastCharacter[]>(characters);
   const voicesRef = useRef<TtsVoiceOption[]>(voices);
+  const localeRef = useRef(locale);
 
   documentRef.current = document;
   voiceSettingsRef.current = voiceSettings;
@@ -457,6 +504,7 @@ export default function App() {
   translationLangRef.current = displaySettings.translationLang;
   charactersRef.current = characters;
   voicesRef.current = voices;
+  localeRef.current = locale;
 
   const handleDisplaySettingsChange = useCallback((next: DisplaySettings) => {
     setDisplaySettings(next);
@@ -900,7 +948,12 @@ export default function App() {
       ].join('|');
 
       const cached = audioCacheRef.current.get(cacheKey);
-      if (cached) return cached;
+      if (cached) {
+        // 最近使った音声として並びの最後へ移し、古い順の削除で消されにくくする
+        audioCacheRef.current.delete(cacheKey);
+        audioCacheRef.current.set(cacheKey, cached);
+        return cached;
+      }
 
       const inFlight = inFlightAudioRef.current.get(cacheKey);
       if (inFlight) return inFlight;
@@ -978,6 +1031,7 @@ export default function App() {
                 ? settings.pauseParagraphMs
                 : settings.pauseSentenceMs;
           pendingNextIndexRef.current = index + 1;
+          pendingContinuousRef.current = true;
           pauseTimerRef.current = window.setTimeout(() => {
             pauseTimerRef.current = null;
             pendingNextIndexRef.current = null;
@@ -1006,6 +1060,7 @@ export default function App() {
           if (repeatSingleLineRef.current) {
             const repeatDelay = Math.max(400, voiceSettingsRef.current.pauseSentenceMs);
             pendingNextIndexRef.current = index;
+            pendingContinuousRef.current = continuous;
             pauseTimerRef.current = window.setTimeout(() => {
               pauseTimerRef.current = null;
               pendingNextIndexRef.current = null;
@@ -1029,6 +1084,7 @@ export default function App() {
                 : settings.pauseSentenceMs;
 
           pendingNextIndexRef.current = index + 1;
+          pendingContinuousRef.current = true;
           pauseTimerRef.current = window.setTimeout(() => {
             pauseTimerRef.current = null;
             pendingNextIndexRef.current = null;
@@ -1049,7 +1105,7 @@ export default function App() {
         const msg = err instanceof Error ? err.message : String(err);
         const engineName = getLocalizedEngineName(
           getEnginePreset(voiceSettingsRef.current.engine),
-          locale,
+          localeRef.current,
         );
         setErrorMessage({ key: 'notice.ttsError', params: { engine: engineName, error: msg } });
         stopPlayback();
@@ -1086,6 +1142,7 @@ export default function App() {
       window.clearTimeout(pauseTimerRef.current);
       pauseTimerRef.current = null;
       pausedNextIndexRef.current = pendingNextIndexRef.current;
+      pausedContinuousRef.current = pendingContinuousRef.current;
       pendingNextIndexRef.current = null;
       setIsPaused(true);
       return;
@@ -1096,7 +1153,7 @@ export default function App() {
       const nextIndex = pausedNextIndexRef.current;
       pausedNextIndexRef.current = null;
       setIsPaused(false);
-      void playLineCore(nextIndex, true, playSessionRef.current);
+      void playLineCore(nextIndex, pausedContinuousRef.current, playSessionRef.current);
       return;
     }
 
@@ -1392,7 +1449,7 @@ export default function App() {
     await window.aozoraApi.cancelAiTask();
   };
 
-  const handleInstallAivisHubModel = async (input: string) => {
+  const handleInstallAivisHubModel = async (input: string): Promise<boolean> => {
     setInstallingAivisModel(true);
     setErrorMessage(null);
     setInfoMessage(null);
@@ -1403,10 +1460,12 @@ export default function App() {
       );
       setInfoMessage(result.message);
       await refreshEngine('aivisspeech', engineUrlsRef.current.aivisspeech);
+      return true;
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'AivisHubモデルのインストールに失敗しました。',
       );
+      return false;
     } finally {
       setInstallingAivisModel(false);
     }
