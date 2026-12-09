@@ -85,7 +85,12 @@ const api: AozoraApi = {
     ipcRenderer.send('app:unsavedState', { hasUnsaved, title }),
   onRequestSaveBeforeClose: (listener: () => Promise<void> | void) => {
     const handler = () => {
-      void listener();
+      // 保存処理が例外で終わっても main が待ちぼうけにならないよう、失敗を必ず通知する
+      Promise.resolve()
+        .then(() => listener())
+        .catch(() => {
+          ipcRenderer.send('app:saveBeforeCloseDone', false);
+        });
     };
     ipcRenderer.on('app:requestSaveBeforeClose', handler);
     return () => {
@@ -123,6 +128,16 @@ const api: AozoraApi = {
     ipcRenderer.on('app:updateAvailable', handler);
     return () => {
       ipcRenderer.removeListener('app:updateAvailable', handler);
+    };
+  },
+  setMediaKeysActive: (active: boolean) => ipcRenderer.send('app:setMediaKeysActive', active),
+  onMediaKey: (listener) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, action: import('../src/shared/types').MediaKeyAction) => {
+      listener(action);
+    };
+    ipcRenderer.on('app:mediaKey', handler);
+    return () => {
+      ipcRenderer.removeListener('app:mediaKey', handler);
     };
   },
   listSystemFonts: () => ipcRenderer.invoke('app:listSystemFonts'),

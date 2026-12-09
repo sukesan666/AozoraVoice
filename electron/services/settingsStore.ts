@@ -70,12 +70,20 @@ function encryptSecret(value: string): { encrypted?: string; plain?: string } {
 }
 
 function decryptSecret(encrypted?: string, plain?: string): string | undefined {
-  if (encrypted && safeStorage.isEncryptionAvailable()) {
-    try {
-      return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
-    } catch {
-      return undefined;
+  if (encrypted) {
+    if (safeStorage.isEncryptionAvailable()) {
+      try {
+        return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
+      } catch {
+        // キーリング側の変更などで復号できない。黙って「未設定」に見せると
+        // 原因が追えないため、ログに残す
+        console.warn('保存済みのAPIキーを復号できませんでした（キーリングの状態が変わった可能性があります）。');
+        return undefined;
+      }
     }
+    // 暗号化済みのキーがあるのにこの環境では復号できない（ファイル上の
+    // 暗号文は残っているので、復号できる環境に戻ればまた使える）
+    console.warn('保存済みのAPIキーがありますが、この環境では復号できません（OSのキーリングが利用できません）。');
   }
   return plain;
 }
@@ -166,7 +174,26 @@ export async function getPublicAiSettings(userDataDir: string): Promise<AiSettin
   };
 }
 
-export async function saveAiSettings(
+// 保存を直列化する: 読み取り→変更→書き込みが2つ同時に走ると、tmp 名が
+// 一意でも「後勝ち」で先の変更（キー更新など）が消えてしまうため
+const saveQueues = new Map<string, Promise<unknown>>();
+
+function serializeSave<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const prev = saveQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  saveQueues.set(key, next);
+  return next;
+}
+
+export function saveAiSettings(
+  userDataDir: string,
+  req: SaveAiSettingsRequest,
+): Promise<AiSettingsPublic> {
+  const filePath = path.join(userDataDir, 'ai-settings.json');
+  return serializeSave(filePath, () => doSaveAiSettings(userDataDir, req));
+}
+
+async function doSaveAiSettings(
   userDataDir: string,
   req: SaveAiSettingsRequest,
 ): Promise<AiSettingsPublic> {
@@ -199,6 +226,12 @@ export async function saveAiSettings(
     if (incoming === undefined) return;
     const trimmed = incoming.trim();
     if (!trimmed) {
+      // 復号できない環境では、保存済みの暗号化キーが「未設定」に見えている
+      // だけのことがある。その状態で空が送られてきてもキーを消さない
+      // （復号できる環境に戻ればまた使える。新しいキーでの上書きは可能）
+      if (stored.encryptedKeys[slot] && !safeStorage.isEncryptionAvailable()) {
+        return;
+      }
       delete stored.encryptedKeys[slot];
       if (stored.plainKeys) delete stored.plainKeys[slot];
       return;

@@ -19,6 +19,7 @@ import type {
   SubtitleMode,
 } from '../../src/shared/types';
 import { hasSpeakableText } from '../../src/shared/speakable';
+import { pruneAudioCache } from './audioCacheService';
 import { buildCueContent } from './cueSheet';
 import { synthesizeSpeech, type TtsServiceAuth } from './ttsService';
 
@@ -38,10 +39,17 @@ export interface TimedSubtitleEntry {
   line: ScriptLine;
 }
 
-let activeExportCancelled = false;
+// キャンセル状態は書き出しごとに持つ。モジュール共有の単一フラグだと、
+// 2つの書き出しが重なったときに片方の開始・キャンセルがもう片方へ漏れる
+interface ExportRunState {
+  cancelled: boolean;
+}
+let currentExportRun: ExportRunState | null = null;
 
 export function cancelCurrentExport() {
-  activeExportCancelled = true;
+  if (currentExportRun) {
+    currentExportRun.cancelled = true;
+  }
 }
 
 /**
@@ -172,7 +180,12 @@ export function createSilenceWavBuffer(
   buf.writeUInt16LE(bitsPerSample, 34);
   buf.write('data', 36, 'ascii');
   buf.writeUInt32LE(dataSize, 40);
-  // データ部は Buffer.alloc により 0（無音）で初期化済み
+  if (bitsPerSample === 8) {
+    // 8bit PCM の無音は符号なしの中点 0x80。0 のままだと最大振幅の
+    // DCオフセットになり、結合部でノイズになる
+    buf.fill(0x80, 44);
+  }
+  // 16bit以上ではデータ部は Buffer.alloc により 0（無音）で初期化済み
   return buf;
 }
 
@@ -366,7 +379,16 @@ export function buildCreditsText(params: {
 }
 
 function sanitizeFileName(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'audiobook';
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    // 末尾のドットや空白は Windows で扱いが不安定なため落とす
+    .replace(/[. ]+$/g, '')
+    .trim();
+  // 長い作品名・著者名で出力パスが Windows の上限を超えて書き出しが
+  // 失敗しないよう、ファイル名部分に上限を設ける
+  const capped =
+    cleaned.length > 120 ? cleaned.slice(0, 120).replace(/[. ]+$/g, '') : cleaned;
+  return capped || 'audiobook';
 }
 
 function runFfmpeg(args: string[]): Promise<void> {
@@ -409,7 +431,8 @@ export async function exportAudiobook(
   onProgress: (event: ExportProgressEvent) => void,
   auth?: TtsServiceAuth,
 ): Promise<ExportAudiobookResult> {
-  activeExportCancelled = false;
+  const runState: ExportRunState = { cancelled: false };
+  currentExportRun = runState;
   const { voiceSettings, dictionary } = req;
   // 章の指定があれば、その章の行だけを書き出す
   const doc = filterDocumentByChapters(req.document, req.chapterIndices);
@@ -419,6 +442,8 @@ export async function exportAudiobook(
   }
 
   await fs.mkdir(cacheDir, { recursive: true });
+  // キャッシュが際限なく増えないよう、古いものから上限まで間引く
+  await pruneAudioCache(cacheDir).catch(() => undefined);
   await fs.mkdir(req.outputDir, { recursive: true });
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aozora-export-'));
@@ -452,7 +477,7 @@ export async function exportAudiobook(
 
     const worker = async () => {
       while (true) {
-        if (activeExportCancelled || firstError) return;
+        if (runState.cancelled || firstError) return;
         const i = nextIndex++;
         if (i >= doc.lines.length) return;
 
@@ -537,8 +562,11 @@ export async function exportAudiobook(
           parseWavHeader(wavBuf);
           hit = true;
           cachedHits++;
+          // 使った音声は「最近使った」扱いにして、キャッシュの自動整理で先に消されないようにする
+          const now = new Date();
+          void fs.utimes(cachedWavPath, now, now).catch(() => undefined);
         } catch {
-          if (activeExportCancelled || firstError) return;
+          if (runState.cancelled || firstError) return;
           try {
             // 同じ内容の行（「はい」など）を同時に合成・保存しないよう、1回の合成を共有する
             let pending = inFlightSynthesis.get(hash);
@@ -601,7 +629,7 @@ export async function exportAudiobook(
       throw firstError;
     }
 
-    if (activeExportCancelled) {
+    if (runState.cancelled) {
       onProgress({
         phase: 'cancelled',
         current: completedCount,

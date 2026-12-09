@@ -4,11 +4,13 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   screen,
   shell,
   type MenuItemConstructorOptions,
+  type WebContents,
 } from 'electron';
 import { parseAozoraPlainText } from '../src/shared/aozoraParser';
 import { isUiLocale, MENU_MESSAGES, type UiLocale } from '../src/shared/locales';
@@ -21,6 +23,7 @@ import type {
   AozoraWorksByAuthorQuery,
   ExportAudiobookRequest,
   ExportBookRequest,
+  MediaKeyAction,
   MorphemeEnginePreference,
   SaveAiSettingsRequest,
   SavedBookProject,
@@ -104,6 +107,7 @@ let mainWindow: BrowserWindow | null = null;
 let hasUnsavedChanges = false;
 let unsavedDocTitle = '';
 let isForceClosing = false;
+let saveBeforeClosePending = false;
 let currentZoomPercent = 100;
 let currentLocale: UiLocale = 'ja';
 let showSamples = true;
@@ -168,13 +172,16 @@ function saveZoomPercent(zoomPercent: number) {
 
 function resolveInitialWindowBounds(): SavedWindowBounds {
   const saved = loadUiPrefs().windowBounds;
+  // 壊れた prefs で巨大なウィンドウにならないよう、最大のディスプレイ作業領域を上限にする
+  const maxWorkWidth = Math.max(1024, ...screen.getAllDisplays().map((d) => d.workArea.width));
+  const maxWorkHeight = Math.max(680, ...screen.getAllDisplays().map((d) => d.workArea.height));
   const width =
     typeof saved?.width === 'number' && Number.isFinite(saved.width)
-      ? Math.max(1024, Math.round(saved.width))
+      ? Math.min(maxWorkWidth, Math.max(1024, Math.round(saved.width)))
       : 1380;
   const height =
     typeof saved?.height === 'number' && Number.isFinite(saved.height)
-      ? Math.max(680, Math.round(saved.height))
+      ? Math.min(maxWorkHeight, Math.max(680, Math.round(saved.height)))
       : 880;
   const isMaximized = Boolean(saved?.isMaximized);
 
@@ -210,6 +217,14 @@ function applyZoomPercent(nextPercent: number) {
 }
 
 function createWindow() {
+  // 新しいウィンドウは新しいセッション: 前のウィンドウの終了まわりの状態を引き継がない
+  // （macOS ではウィンドウを作り直すため、isForceClosing が残ると未保存ガードが無効化されたままになる）
+  isForceClosing = false;
+  saveBeforeClosePending = false;
+  hasUnsavedChanges = false;
+  unsavedDocTitle = '';
+  // 前のウィンドウで読み上げ中のまま閉じた場合に、メディアキーを持ったままにしない
+  unregisterMediaKeys();
   const iconPath = path.join(__dirname, '../build/icon.png');
   const initialBounds = resolveInitialWindowBounds();
   mainWindow = new BrowserWindow({
@@ -272,8 +287,15 @@ function createWindow() {
   // ファイルをウィンドウに落としたときなどに、アプリの画面がそのファイルに置き換わって
   // 作業中の内容が消えないよう、アプリ以外のページへの移動を止める
   const appOrigin = isDev ? 'http://localhost:5173' : null;
-  const isAppUrl = (url: string) =>
-    appOrigin ? url.startsWith(appOrigin) : url.startsWith('file://') && url.includes('/dist/index.html');
+  const isAppUrl = (url: string) => {
+    try {
+      const parsed = new URL(url);
+      if (appOrigin) return parsed.origin === appOrigin;
+      return parsed.protocol === 'file:' && parsed.pathname.endsWith('/dist/index.html');
+    } catch {
+      return false;
+    }
+  };
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isAppUrl(url)) event.preventDefault();
   });
@@ -363,6 +385,10 @@ function createWindow() {
       return;
     }
     e.preventDefault();
+    if (saveBeforeClosePending) {
+      // レンダラの保存応答待ちの間は、確認ダイアログを重ねて出さない
+      return;
+    }
     const win = mainWindow;
     const m = MENU_MESSAGES[currentLocale] ?? MENU_MESSAGES.ja;
     const titleLabel = unsavedDocTitle ? `「${unsavedDocTitle}」` : m.unsavedCurrentWork;
@@ -378,7 +404,16 @@ function createWindow() {
       })
       .then((res) => {
         if (res.response === 0) {
+          saveBeforeClosePending = true;
           win.webContents.send('app:requestSaveBeforeClose');
+          // レンダラから完了通知が来ないまま固まらないよう、一定時間で
+          // 「保存して終了」を取り消して確認ダイアログに戻れるようにする
+          setTimeout(() => {
+            if (saveBeforeClosePending && !win.isDestroyed() && !isForceClosing) {
+              saveBeforeClosePending = false;
+              win.close();
+            }
+          }, 15000);
         } else if (res.response === 1) {
           isForceClosing = true;
           win.close();
@@ -392,6 +427,12 @@ function createWindow() {
 }
 
 function registerIpcHandlers() {
+  // 進捗通知は送信先が破棄済みだと例外になり得るので、生存を確認してから送る
+  const sendProgress = (sender: WebContents, channel: string, payload: unknown) => {
+    if (!sender.isDestroyed()) {
+      sender.send(channel, payload);
+    }
+  };
   const getUserData = () => app.getPath('userData');
   const getCatalogCacheDir = () => path.join(getUserData(), 'catalog');
 
@@ -506,7 +547,7 @@ function registerIpcHandlers() {
       doc,
       secrets,
       (progress) => {
-        event.sender.send('ai:progress', progress);
+        sendProgress(event.sender, 'ai:progress', progress);
       },
       targetLang,
     );
@@ -515,14 +556,14 @@ function registerIpcHandlers() {
   ipcMain.handle('ai:translate', async (event, req: TranslateDocumentRequest) => {
     const secrets = await getResolvedAiSecrets(getUserData());
     return runTranslateDocument(req, secrets, (progress) => {
-      event.sender.send('ai:progress', progress);
+      sendProgress(event.sender, 'ai:progress', progress);
     });
   });
 
   ipcMain.handle('ai:suggestReadings', async (event, doc: AozoraDocument) => {
     const secrets = await getResolvedAiSecrets(getUserData());
     return runSuggestReadings(doc, secrets, (progress) => {
-      event.sender.send('ai:progress', progress);
+      sendProgress(event.sender, 'ai:progress', progress);
     });
   });
 
@@ -548,7 +589,7 @@ function registerIpcHandlers() {
       req,
       audioCacheDir,
       (progress) => {
-        event.sender.send('export:progress', progress);
+        sendProgress(event.sender, 'export:progress', progress);
       },
       await getTtsAuth(),
     );
@@ -700,7 +741,7 @@ function registerIpcHandlers() {
   ipcMain.handle('morpheme:install', async (event, engine: MorphemeEnginePreference) => {
     if (engine === 'sudachi') {
       await downloadSudachiFullDictionary(getUserData(), (progress) => {
-        event.sender.send('morpheme:progress', {
+        sendProgress(event.sender, 'morpheme:progress', {
           engine: 'sudachi',
           phase: progress.phase,
           percent: progress.percent,
@@ -712,7 +753,7 @@ function registerIpcHandlers() {
     }
     if (engine === 'vibrato' || engine === 'lindera' || engine === 'ginza') {
       await installExtraMorphemeEngine(engine, (progress) => {
-        event.sender.send('morpheme:progress', progress);
+        sendProgress(event.sender, 'morpheme:progress', progress);
       });
       clearMorphemeCache();
       return buildAllMorphemeEnginesStatus();
@@ -727,7 +768,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('sudachi:downloadFull', async (event) => {
     await downloadSudachiFullDictionary(getUserData(), (progress) => {
-      event.sender.send('sudachi:progress', progress);
+      sendProgress(event.sender, 'sudachi:progress', progress);
     });
     clearMorphemeCache();
     return buildMorphemeStatus();
@@ -742,7 +783,16 @@ function registerIpcHandlers() {
     unsavedDocTitle = payload?.title ?? '';
   });
 
+  ipcMain.on('app:setMediaKeysActive', (_event, active: unknown) => {
+    if (active === true) {
+      registerMediaKeys();
+    } else {
+      unregisterMediaKeys();
+    }
+  });
+
   ipcMain.on('app:saveBeforeCloseDone', (_event, success: boolean) => {
+    saveBeforeClosePending = false;
     if (success && mainWindow) {
       isForceClosing = true;
       mainWindow.close();
@@ -930,10 +980,15 @@ function setupApplicationMenu() {
             void (async () => {
               const win = mainWindow;
               const loc = MENU_MESSAGES[currentLocale] ?? MENU_MESSAGES.ja;
+              // ウィンドウが無い状態（macOS で全て閉じた後など）でも落ちないよう、
+              // 親ウィンドウなしのダイアログにフォールバックする
+              const parent = win ?? BrowserWindow.getFocusedWindow() ?? undefined;
+              const showBox = (options: Electron.MessageBoxOptions) =>
+                parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
               try {
                 const info = await checkForAppUpdate(app.getVersion());
                 if (info.hasUpdate) {
-                  const res = await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                  const res = await showBox({
                     type: 'info',
                     title: loc.updateAvailableTitle,
                     message: loc.updateAvailableMsg
@@ -943,11 +998,11 @@ function setupApplicationMenu() {
                     defaultId: 0,
                     cancelId: 1,
                   });
-                  if (res.response === 0) {
+                  if (res.response === 0 && /^https?:\/\//i.test(info.releaseUrl)) {
                     await shell.openExternal(info.releaseUrl);
                   }
                 } else {
-                  await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                  await showBox({
                     type: 'info',
                     title: loc.updateUpToDateTitle,
                     message: loc.updateUpToDateMsg.replace('{current}', info.currentVersion),
@@ -955,12 +1010,12 @@ function setupApplicationMenu() {
                   });
                 }
               } catch {
-                await dialog.showMessageBox(win ?? BrowserWindow.getFocusedWindow()!, {
+                await showBox({
                   type: 'warning',
                   title: loc.checkUpdates,
                   message: loc.updateCheckFailed,
                   buttons: ['OK'],
-                });
+                }).catch(() => undefined);
               }
             })();
           },
@@ -972,7 +1027,65 @@ function setupApplicationMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+/**
+ * OS のメディアキー（再生/一時停止・次へ・前へ）を横取りして renderer へ転送する。
+ * 他アプリが使用中などで登録に失敗しても、アプリ自体は通常通り動くよう失敗は無視する。
+ * メディアキーはOS全体で1つのアプリにしか届かないため、読み上げ中（一時停止中を含む）だけ登録し、
+ * それ以外のときは音楽アプリなど他のアプリがメディアキーを使えるように手放す。
+ */
+let mediaKeysRegistered = false;
+const MEDIA_KEY_ACCELERATORS = ['MediaPlayPause', 'MediaNextTrack', 'MediaPreviousTrack'];
+
+function unregisterMediaKeys() {
+  if (!mediaKeysRegistered) return;
+  mediaKeysRegistered = false;
+  for (const accelerator of MEDIA_KEY_ACCELERATORS) {
+    try {
+      globalShortcut.unregister(accelerator);
+    } catch {
+      // 無視
+    }
+  }
+}
+
+function registerMediaKeys() {
+  if (mediaKeysRegistered) return;
+  mediaKeysRegistered = true;
+  const send = (action: MediaKeyAction) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app:mediaKey', action);
+    }
+  };
+  const bindings: Array<[string, MediaKeyAction]> = [
+    ['MediaPlayPause', 'play-pause'],
+    ['MediaNextTrack', 'next'],
+    ['MediaPreviousTrack', 'previous'],
+  ];
+  for (const [accelerator, action] of bindings) {
+    try {
+      globalShortcut.register(accelerator, () => send(action));
+    } catch {
+      // 登録失敗は無視（そのキーだけ使えない）
+    }
+  }
+}
+
+// 二重起動を防ぐ: 複数インスタンスが同じ userData（設定・ライブラリ・キャッシュ）を
+// 同時に読み書きすると互いの変更を消し合うため、2つ目は既存ウィンドウを前面に出して終わる
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+app.on('second-instance', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+});
+
 app.whenReady().then(() => {
+  // 2つ目の起動では、終了処理中にウィンドウや常駐プロセスを作らない
+  if (!gotSingleInstanceLock) return;
   const userDataDir = app.getPath('userData');
   const resourcesDir = app.isPackaged ? process.resourcesPath : undefined;
   initSudachiPaths(userDataDir, resourcesDir);
@@ -1012,6 +1125,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  globalShortcut.unregisterAll();
   // 書き出し・AI処理・ダウンロードの途中で終了しても、裏で処理が残り続けないよう止める
   cancelCurrentExport();
   cancelActiveAiTask();

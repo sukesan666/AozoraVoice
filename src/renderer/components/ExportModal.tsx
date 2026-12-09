@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   FileAudio,
   FileText,
   FolderOpen,
+  ListChecks,
   Loader2,
   Subtitles,
   X,
@@ -29,6 +30,7 @@ import type {
   ExportAudiobookResult,
   ExportBookResult,
   ExportProgressEvent,
+  LibraryBookSummary,
   SubtitleMode,
   TtsVoiceOption,
   TtsVoiceSettings,
@@ -45,6 +47,18 @@ interface ExportModalProps {
   dictionary: DictionaryEntry[];
   translationLang: string;
   displaySettings: DisplaySettings;
+  libraryBooks: LibraryBookSummary[];
+  globalDictionary: DictionaryEntry[];
+}
+
+type BatchJobStatus = 'pending' | 'running' | 'done' | 'error' | 'cancelled';
+
+interface BatchJobState {
+  id: string;
+  title: string;
+  author: string;
+  status: BatchJobStatus;
+  detail?: string;
 }
 
 function formatDuration(ms: number): string {
@@ -72,6 +86,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   dictionary,
   translationLang,
   displaySettings,
+  libraryBooks,
+  globalDictionary,
 }) => {
   const { locale, t } = useI18n();
   // 新しい文言は日本語と英語のみ。それ以外の言語では英語で表示する
@@ -112,6 +128,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // 章ごとの分割は MP3 / M4B のときだけ（FLAC / WAV は .cue で章を伝える）
   const canSplitByChapter = format === 'mp3' || format === 'm4b';
 
+  // 一括書き出し（ライブラリの複数作品を順番に書き出すキュー）
+  const [batchSelected, setBatchSelected] = useState<Set<string>>(new Set());
+  const [batchJobs, setBatchJobs] = useState<BatchJobState[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const batchCancelRef = useRef(false);
+
   // 別の作品に切り替えたら、章の選択を「すべて書き出す」に戻す
   useEffect(() => {
     setExcludedChapters(new Set());
@@ -120,6 +142,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setBookResult(null);
     setProgress(null);
     setError(null);
+    setBatchJobs([]);
+    setBatchSelected(new Set());
   }, [document.id]);
 
   useEffect(() => {
@@ -278,6 +302,137 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleCancel = async () => {
+    await window.aozoraApi.cancelExportAudiobook();
+  };
+
+  const handleStartBatch = async () => {
+    if (batchSelected.size === 0) {
+      setError(tl('一括書き出しする作品を1つ以上選んでください。', 'Select at least one book for batch export.'));
+      return;
+    }
+    if (!outputDir) {
+      const dir = await window.aozoraApi.selectOutputDirectory();
+      if (!dir) return;
+      setOutputDir(dir);
+      await runBatchExport(dir);
+      return;
+    }
+    await runBatchExport(outputDir);
+  };
+
+  // 選択されたライブラリ作品を、現在の音声設定のまま1冊ずつ順番に書き出す。
+  // 作品はアプリに読み込まず、保存データから直接書き出すので、開いている作品は切り替わらない。
+  const runBatchExport = async (targetDir: string) => {
+    const books = libraryBooks.filter((b) => batchSelected.has(b.id));
+    if (books.length === 0) return;
+
+    batchCancelRef.current = false;
+    setBatchRunning(true);
+    setExporting(true);
+    setError(null);
+    setResult(null);
+    setProgress(null);
+    setBatchJobs(
+      books.map((b) => ({ id: b.id, title: b.title, author: b.author, status: 'pending' as BatchJobStatus })),
+    );
+
+    const voiceLabels: Record<string, string> = {};
+    for (const v of voices) {
+      voiceLabels[v.id] = v.label;
+    }
+    const updateJob = (id: string, patch: Partial<BatchJobState>) =>
+      setBatchJobs((prev) => prev.map((j) => (j.id === id ? { ...j, ...patch } : j)));
+
+    try {
+      for (const book of books) {
+        if (batchCancelRef.current) {
+          updateJob(book.id, { status: 'cancelled' });
+          continue;
+        }
+        updateJob(book.id, { status: 'running' });
+        try {
+          let jobDocument: AozoraDocument;
+          let jobVoiceSettings: TtsVoiceSettings;
+          let jobDictionary: DictionaryEntry[];
+          if (book.id === document.id) {
+            // 開いている作品は、未保存の変更も含めて今の状態で書き出す
+            jobDocument = document;
+            jobVoiceSettings = voiceSettings;
+            jobDictionary = dictionary;
+          } else {
+            const project = await window.aozoraApi.loadLibraryBook(book.id);
+            // 作品を読み込んでいる間に中止が押された場合は、書き出しを始めない
+            if (batchCancelRef.current) {
+              updateJob(book.id, { status: 'cancelled' });
+              continue;
+            }
+            jobDocument = project.document;
+            // 作品を開いたときと同じ規則: 保存時のエンジンが現在のエンジンと
+            // 一致する場合だけ、登場人物ごとの声割り当てを引き継ぐ
+            const engineMatches = !project.engine || project.engine === voiceSettings.engine;
+            jobVoiceSettings = {
+              ...voiceSettings,
+              characterVoiceMap: engineMatches ? (project.characterVoiceMap ?? {}) : {},
+            };
+            // 辞書は「作品専用を優先し、全作品共通で補う」2層マージ
+            const projectDict = Array.isArray(project.dictionary) ? project.dictionary : [];
+            const projectSurfaces = new Set(projectDict.map((e) => e.surface));
+            jobDictionary = [
+              ...projectDict,
+              ...globalDictionary.filter((e) => !projectSurfaces.has(e.surface)),
+            ];
+          }
+
+          const res = await window.aozoraApi.exportAudiobook({
+            document: jobDocument,
+            voiceSettings: jobVoiceSettings,
+            engineBaseUrl,
+            voiceLabels,
+            dictionary: jobDictionary,
+            outputDir: targetDir,
+            format,
+            speechSource,
+            splitByChapter: splitByChapter && canSplitByChapter,
+            normalizeLoudness,
+            exportSrt,
+            srtIncludeSpeaker,
+            srtMaxCharsPerLine: Math.min(60, Math.max(10, Math.round(srtMaxCharsPerLine) || 24)),
+            srtMode,
+            translationLang,
+            exportCredits,
+            srtApplyFont,
+            bodyFontFamily: resolveBodyPrimaryFontName(displaySettings),
+            translationFontFamily: resolveTranslationPrimaryFontName(displaySettings),
+          });
+
+          if (res.cancelled) {
+            updateJob(book.id, { status: 'cancelled' });
+            // キャンセルされたら後続のジョブも止める
+            batchCancelRef.current = true;
+          } else if (res.success) {
+            updateJob(book.id, {
+              status: 'done',
+              detail: `${res.audioFiles.length} files / ${formatDuration(res.totalDurationMs)}`,
+            });
+          } else {
+            updateJob(book.id, { status: 'error', detail: res.error ?? 'unknown error' });
+          }
+        } catch (err) {
+          updateJob(book.id, {
+            status: 'error',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    } finally {
+      setBatchRunning(false);
+      setExporting(false);
+      void refreshCacheStats();
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    batchCancelRef.current = true;
     await window.aozoraApi.cancelExportAudiobook();
   };
 
@@ -643,6 +798,135 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
+          {/* 一括書き出し（ライブラリの複数作品を順番に） */}
+          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+                <ListChecks className="h-4 w-4 text-emerald-400" />
+                {tl('一括書き出し（ライブラリ）', 'Batch export (Library)')}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exporting || libraryBooks.length === 0}
+                  onClick={() => setBatchSelected(new Set(libraryBooks.map((b) => b.id)))}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-40"
+                >
+                  {tl('すべて選ぶ', 'Select all')}
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting || batchSelected.size === 0}
+                  onClick={() => setBatchSelected(new Set())}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-40"
+                >
+                  {tl('選択を解除', 'Clear')}
+                </button>
+              </div>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              {tl(
+                '選んだ作品を、上の音声設定のまま1冊ずつ順番に書き出します（全章対象）。開いている作品は切り替わりません。',
+                'Exports the selected books one by one with the audio settings above (all chapters). The open book is not switched.',
+              )}
+            </p>
+            {libraryBooks.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                {tl('ライブラリに保存された作品がありません。', 'No books saved in the library yet.')}
+              </p>
+            ) : (
+              <div className="max-h-44 space-y-1 overflow-y-auto pr-1">
+                {libraryBooks.map((book) => {
+                  const job = batchJobs.find((j) => j.id === book.id);
+                  return (
+                    <div key={book.id} className="flex items-center gap-2">
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          disabled={exporting}
+                          checked={batchSelected.has(book.id)}
+                          onChange={(e) =>
+                            setBatchSelected((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) {
+                                next.add(book.id);
+                              } else {
+                                next.delete(book.id);
+                              }
+                              return next;
+                            })
+                          }
+                          className="accent-emerald-500"
+                        />
+                        <span className="truncate">
+                          {book.title}（{book.author}）
+                          {book.id === document.id && (
+                            <span className="ml-1 text-[10px] text-indigo-300">
+                              {tl('開いている作品', 'open now')}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                      {job && (
+                        <span className="flex shrink-0 items-center gap-1 text-[11px]">
+                          {job.status === 'running' && (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                              <span className="text-indigo-300">{tl('書き出し中', 'Exporting')}</span>
+                            </>
+                          )}
+                          {job.status === 'done' && (
+                            <>
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                              <span className="text-emerald-300">{job.detail}</span>
+                            </>
+                          )}
+                          {job.status === 'error' && (
+                            <>
+                              <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                              <span className="max-w-44 truncate text-rose-300" title={job.detail}>
+                                {job.detail}
+                              </span>
+                            </>
+                          )}
+                          {job.status === 'cancelled' && (
+                            <span className="text-slate-400">{tl('中止', 'Cancelled')}</span>
+                          )}
+                          {job.status === 'pending' && (
+                            <span className="text-slate-500">{tl('待機中', 'Queued')}</span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {batchRunning ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCancelBatch()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  {tl('キューを中止', 'Stop queue')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={exporting || batchSelected.size === 0}
+                  onClick={() => void handleStartBatch()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  <ListChecks className="h-3.5 w-3.5" />
+                  {tl('一括書き出しを開始', 'Start batch export')}
+                  {batchSelected.size > 0 && ` (${batchSelected.size})`}
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* 音声キャッシュ */}
           <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
             <div>
@@ -827,7 +1111,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           {exporting && exportTab === 'audio' ? (
             <button
               type="button"
-              onClick={() => void handleCancel()}
+              onClick={() => void (batchRunning ? handleCancelBatch() : handleCancel())}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
             >
               <XCircle className="h-3.5 w-3.5" />

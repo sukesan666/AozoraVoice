@@ -8,38 +8,107 @@ import type { AozoraDocument } from '../../src/shared/types';
 import { parseEpubBuffer } from './epubLoader';
 
 /**
- * バイト列からShift_JIS(CP932)かUTF-8かを推定してデコードする
+ * 厳密デコードを試し、バイト列として正しいエンコーディングならその文字列を返す。
+ * 通常の（置換しながら読む）デコードと違い、正規の U+FFFD を含む UTF-8 を
+ * 「文字化け」と誤判定しないための判定に使う。
+ */
+function tryDecodeStrict(buf: Buffer, encoding: string): string | null {
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(buf);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * バイト列から日本語の文字コードを推定してデコードする
  */
 function decodeJapaneseBuffer(buf: Buffer, hintHtml = false): string {
+  // BOM があればそれを最優先する
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf-8');
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return iconv.decode(buf, 'utf-16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return iconv.decode(buf, 'utf-16be');
+  }
+
   if (hintHtml) {
-    // 先頭2KBだけASCIIとして読み、charset指定を確認
-    const headAscii = buf.subarray(0, 2048).toString('ascii').toLowerCase();
+    // 先頭8KBだけASCIIとして読み、charset指定を確認
+    const headAscii = buf.subarray(0, 8192).toString('ascii').toLowerCase();
     if (headAscii.includes('shift_jis') || headAscii.includes('shift-jis') || headAscii.includes('sjis')) {
       return iconv.decode(buf, 'cp932');
     }
     if (headAscii.includes('utf-8') || headAscii.includes('utf8')) {
       return buf.toString('utf-8');
     }
+    if (headAscii.includes('euc-jp') || headAscii.includes('eucjp')) {
+      return iconv.decode(buf, 'euc-jp');
+    }
   }
 
-  // UTF-8としてデコードして文字化け置換文字(U+FFFD)が出なければUTF-8、出たらCP932
-  const utf8Text = buf.toString('utf-8');
-  if (!utf8Text.includes('\uFFFD')) {
+  // UTF-8 として厳密に読めれば UTF-8（本文中の正規の U+FFFD で誤判定しない）
+  const utf8Text = tryDecodeStrict(buf, 'utf-8');
+  if (utf8Text !== null) {
     return utf8Text;
+  }
+  // EUC-JP として厳密に読める場合はそちら（CP932 のバイト列は通常ここで弾かれる）
+  const eucText = tryDecodeStrict(buf, 'euc-jp');
+  if (eucText !== null) {
+    return eucText;
   }
   return iconv.decode(buf, 'cp932');
 }
 
+const FETCH_TIMEOUT_MS = 60_000;
+// 青空文庫の HTML / ZIP には十分すぎる上限。誤ったURLで巨大な応答を丸ごと
+// メモリに載せて落ちるのを防ぐ
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+
 async function fetchBuffer(url: string): Promise<Buffer> {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'AozoraVoice/0.1 (+https://github.com/aozora-voice)',
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`取得に失敗しました (HTTP ${res.status}): ${url}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'AozoraVoice/0.1 (+https://github.com/aozora-voice)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`取得に失敗しました (HTTP ${res.status}): ${url}`);
+    }
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`ファイルが大きすぎます (${Math.round(declared / 1024 / 1024)}MB): ${url}`);
+    }
+    if (!res.body) {
+      return Buffer.from(await res.arrayBuffer());
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_DOWNLOAD_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`ファイルが大きすぎます (${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB超): ${url}`);
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks);
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`取得がタイムアウトしました (${FETCH_TIMEOUT_MS / 1000}秒): ${url}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return Buffer.from(await res.arrayBuffer());
 }
 
 /**
@@ -51,8 +120,14 @@ export async function loadAozoraFromUrl(inputUrl: string): Promise<AozoraDocumen
     throw new Error('有効な http:// または https:// のURLを入力してください。');
   }
 
-  // ZIP直リンクの場合
-  if (trimmedUrl.toLowerCase().endsWith('.zip')) {
+  // ZIP直リンクの場合（クエリ文字列が付いていても判定できるようパス部分で見る）
+  let urlPathname = trimmedUrl;
+  try {
+    urlPathname = new URL(trimmedUrl).pathname;
+  } catch {
+    // URLとして解釈できない場合は元の文字列で判定する
+  }
+  if (urlPathname.toLowerCase().endsWith('.zip')) {
     const zipBuf = await fetchBuffer(trimmedUrl);
     return parseAozoraZipBuffer(zipBuf, trimmedUrl);
   }
@@ -102,6 +177,9 @@ export async function loadAozoraFromUrl(inputUrl: string): Promise<AozoraDocumen
   });
 }
 
+// 解凍後サイズの上限（高圧縮率の細工ZIPでメモリを使い切らないため）
+const MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024;
+
 function parseAozoraZipBuffer(zipBuf: Buffer, sourceUrl: string): AozoraDocument {
   const zip = new AdmZip(zipBuf);
   const txtEntry = zip
@@ -110,6 +188,9 @@ function parseAozoraZipBuffer(zipBuf: Buffer, sourceUrl: string): AozoraDocument
 
   if (!txtEntry) {
     throw new Error('ZIPファイル内にテキストファイル（.txt）が見つかりませんでした。');
+  }
+  if (txtEntry.header.size > MAX_ZIP_ENTRY_BYTES) {
+    throw new Error('ZIP内のテキストファイルが大きすぎます。');
   }
 
   // 青空文庫の公式 ZIP は Shift_JIS だが、自作の ZIP は UTF-8 のこともあるため自動で見分ける

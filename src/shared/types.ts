@@ -454,6 +454,12 @@ export interface AppUpdateInfo {
   publishedAt?: string;
 }
 
+/** メインプロセスの globalShortcut から届くメディアキー操作 */
+export type MediaKeyAction = 'play-pause' | 'next' | 'previous';
+
+/** スリープタイマー設定: 'off'（無効） / 'chapter'（章の終わりで停止） / 数値（分後に停止） */
+export type SleepTimerMode = 'off' | 'chapter' | number;
+
 export type MorphemeEnginePreference =
   | 'sudachi'
   | 'vibrato'
@@ -552,6 +558,9 @@ export interface AozoraApi {
   onChangeTheme: (listener: (theme: ThemeId) => void) => () => void;
   checkForUpdates: () => Promise<AppUpdateInfo>;
   onUpdateAvailable: (listener: (info: AppUpdateInfo) => void) => () => void;
+  onMediaKey: (listener: (action: MediaKeyAction) => void) => () => void;
+  /** 読み上げ中だけメディアキーを使う（それ以外は他のアプリに譲る） */
+  setMediaKeysActive: (active: boolean) => void;
   listSystemFonts: () => Promise<string[]>;
   getSudachiStatus: () => Promise<SudachiStatus>;
   getMorphemeEnginesStatus: () => Promise<MorphemeEnginesStatus>;

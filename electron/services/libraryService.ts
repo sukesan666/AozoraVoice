@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { LibraryBookSummary, SavedBookProject } from '../../src/shared/types';
@@ -8,7 +9,13 @@ function sanitizeId(id: string): string {
   if (!safe) {
     throw new Error('無効なライブラリIDです。');
   }
-  return safe;
+  if (safe === id) {
+    return safe;
+  }
+  // 置換で別々のIDが同じ名前に潰れる（例: a/b と a:b がどちらも a_b）と
+  // 本同士が上書きし合うため、置換が起きた場合だけ元のIDの短いハッシュを付ける
+  const suffix = crypto.createHash('sha256').update(id).digest('hex').slice(0, 8);
+  return `${safe}_${suffix}`;
 }
 
 export function buildLibrarySummary(project: SavedBookProject): LibraryBookSummary {
@@ -122,7 +129,24 @@ export async function loadLibraryBook(
   const safeId = sanitizeId(id);
   const targetPath = path.join(libraryDir, `${safeId}.json`);
   const raw = await fs.readFile(targetPath, 'utf-8');
-  return JSON.parse(raw) as SavedBookProject;
+  let parsed: SavedBookProject;
+  try {
+    parsed = JSON.parse(raw) as SavedBookProject;
+  } catch {
+    throw new Error('ライブラリの本データが壊れています。');
+  }
+  // 形が違うデータをそのまま返すと後段で実行時エラーになるため、ここで弾く
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !parsed.document ||
+    !Array.isArray(parsed.document.lines) ||
+    !Array.isArray(parsed.document.chapters) ||
+    !Array.isArray(parsed.characters)
+  ) {
+    throw new Error('ライブラリの本データの形式が正しくありません。');
+  }
+  return parsed;
 }
 
 export async function deleteLibraryBook(libraryDir: string, id: string): Promise<void> {

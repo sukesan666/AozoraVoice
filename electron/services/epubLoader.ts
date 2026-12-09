@@ -1,6 +1,7 @@
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import * as cheerio from 'cheerio';
+import iconv from 'iconv-lite';
 import { parseAozoraXhtml } from '../../src/shared/aozoraParser';
 import type { AozoraDocument } from '../../src/shared/types';
 
@@ -18,9 +19,26 @@ interface ManifestItem {
   properties: string;
 }
 
+// 1エントリの解凍後サイズ上限（細工されたEPUBでメモリを使い切らないため）
+const MAX_EPUB_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_EPUB_TOTAL_BYTES = 1024 * 1024 * 1024;
+
 function readText(zip: AdmZip, entryPath: string): string | null {
   const entry = zip.getEntry(entryPath);
-  return entry ? entry.getData().toString('utf-8') : null;
+  if (!entry) return null;
+  if (entry.header.size > MAX_EPUB_ENTRY_BYTES) return null;
+  const buf = entry.getData();
+  // EPUB仕様では UTF-16 も許容されるため、BOM があればそれに従う
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return iconv.decode(buf, 'utf-16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return iconv.decode(buf, 'utf-16be');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf-8');
+  }
+  return buf.toString('utf-8');
 }
 
 /** 名前空間の接頭辞（dc:title など）を除いた要素名を返す */
@@ -50,7 +68,9 @@ function resolveInZip(baseDir: string, href: string): string {
     // 不正なエスケープはそのまま使う
   }
   const joined = baseDir ? path.posix.join(baseDir, decoded) : decoded;
-  return path.posix.normalize(joined);
+  // "/OEBPS/chapter.xhtml" のようなルート絶対形式の href は、先頭の / を
+  // 落とさないとZIP内エントリ名と一致せず章が黙って欠落する
+  return path.posix.normalize(joined).replace(/^\/+/, '');
 }
 
 /**
@@ -89,10 +109,17 @@ export function parseEpubBuffer(buf: Buffer, sourceUrl?: string): AozoraDocument
     throw new Error('EPUB（ZIP）として開けませんでした。');
   }
 
+  const totalEntrySize = zip
+    .getEntries()
+    .reduce((sum, entry) => sum + (entry.header.size || 0), 0);
+  if (totalEntrySize > MAX_EPUB_TOTAL_BYTES) {
+    throw new Error('EPUBの展開後サイズが大きすぎます。');
+  }
+
   assertNoDrm(zip);
 
   const containerXml = readText(zip, 'META-INF/container.xml');
-  const opfPath = containerXml?.match(/full-path="([^"]+)"/)?.[1];
+  const opfPath = containerXml?.match(/full-path\s*=\s*["']([^"']+)["']/)?.[1];
   if (!opfPath) {
     throw new Error('EPUB の構成ファイル（container.xml）が見つかりませんでした。');
   }

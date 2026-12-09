@@ -11,6 +11,9 @@ import {
   Languages,
   ListMusic,
   Loader2,
+  Maximize2,
+  Minimize2,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Pause,
@@ -19,6 +22,8 @@ import {
   RotateCcw,
   Save,
   Search,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Square,
   Type,
@@ -46,6 +51,7 @@ import type {
   MorphemeToken,
   ReadingDisplayMode,
   ScriptLine,
+  SleepTimerMode,
   ThemeId,
 } from '@shared/types';
 import { UI_LOCALES, useI18n, type UiLocale } from '../i18n';
@@ -69,6 +75,11 @@ interface ScriptEditorProps {
   onStartContinuous: (startIndex: number) => void;
   onTogglePause: () => void;
   onStop: () => void;
+  sleepTimerMode: SleepTimerMode;
+  sleepRemainingSec: number | null;
+  onSleepTimerChange: (mode: SleepTimerMode) => void;
+  compactMode: boolean;
+  onToggleCompactMode: () => void;
   onUpdateLineReading: (lineId: string, customReading: string | undefined) => void;
   onUpdateLineTranslation: (lineId: string, lang: string, text: string) => void;
   onUpdateLineCharacter: (lineId: string, character: string) => void;
@@ -143,6 +154,11 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   onStartContinuous,
   onTogglePause,
   onStop,
+  sleepTimerMode,
+  sleepRemainingSec,
+  onSleepTimerChange,
+  compactMode,
+  onToggleCompactMode,
   onUpdateLineReading,
   onUpdateLineTranslation,
   onUpdateLineCharacter,
@@ -238,6 +254,13 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     setFindCursor(0);
     morphemeMapRef.current = {};
     setMorphemeMap({});
+    // 編集中の読み・翻訳ドラフトも破棄する。行IDは作品ごとに同じ採番
+    // （line-連番）のため、残すと別作品の同番号行に前の作品のドラフトが
+    // 表示され、そのまま保存できてしまう
+    setEditingReadingId(null);
+    setReadingDraft('');
+    setEditingTranslationId(null);
+    setTranslationDraft('');
   }, [document?.id]);
 
   // 形態素解析エンジン切替（Sudachi ↔ kuromoji）時はレンダラー側マップをリセットして即座に再解析
@@ -554,6 +577,149 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     onDisplaySettingsChange(next);
   };
 
+  const formatSleepRemaining = (sec: number): string => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  // スリープタイマーの選択UI（通常バーとミニプレイヤーで共用）
+  const renderSleepTimerControl = () => (
+    <div
+      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1"
+      title={t('editor.sleepTimer')}
+    >
+      <Moon className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+      <select
+        value={sleepTimerMode === 'off' ? 'off' : sleepTimerMode === 'chapter' ? 'chapter' : String(sleepTimerMode)}
+        onChange={(e) => {
+          const v = e.target.value;
+          onSleepTimerChange(v === 'off' ? 'off' : v === 'chapter' ? 'chapter' : Number(v));
+        }}
+        className="bg-slate-900 text-[11px] font-semibold text-slate-200 focus:outline-none"
+      >
+        <option value="off">{t('editor.sleepOff')}</option>
+        {[10, 20, 30, 45, 60].map((m) => (
+          <option key={m} value={String(m)}>
+            {t('editor.sleepMinutes', { count: m })}
+          </option>
+        ))}
+        <option value="chapter">{t('editor.sleepChapterEnd')}</option>
+      </select>
+      {sleepRemainingSec !== null && (
+        <span className="font-mono text-[11px] tabular-nums text-indigo-300">
+          {t('editor.sleepRemaining', { time: formatSleepRemaining(sleepRemainingSec) })}
+        </span>
+      )}
+    </div>
+  );
+
+  // ミニプレイヤー: 再生操作だけのコンパクト表示
+  if (compactMode) {
+    const cur = playingIndex ?? bookmarkIndex ?? 0;
+    const goPrev = () => {
+      const idx = Math.max(0, cur - 1);
+      if (isContinuousPlaying) {
+        onStartContinuous(idx);
+      } else {
+        onPlaySingleLine(idx);
+      }
+    };
+    const goNext = () => {
+      const idx = Math.min(document.lines.length - 1, cur + 1);
+      if (isContinuousPlaying) {
+        onStartContinuous(idx);
+      } else {
+        onPlaySingleLine(idx);
+      }
+    };
+    return (
+      <main className="flex flex-1 items-center justify-center overflow-hidden bg-slate-950 px-6">
+        <div className="flex w-full max-w-xl flex-col items-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 px-6 py-5">
+          <div className="w-full min-w-0 text-center">
+            <div className="truncate text-sm font-bold text-slate-100">{document.title}</div>
+            <div className="mt-0.5 truncate text-xs text-slate-400">
+              {document.author}
+              {' / '}
+              {t('editor.playingProgress', {
+                current: (playingIndex ?? bookmarkIndex ?? 0) + 1,
+                total: document.lines.length,
+              })}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={goPrev}
+              className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-900 p-2 text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <SkipBack className="h-4 w-4" />
+            </button>
+            {!isContinuousPlaying && playingIndex === null ? (
+              <button
+                type="button"
+                onClick={() => onStartContinuous(playingIndex ?? bookmarkIndex ?? 0)}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                {bookmarkIndex !== null && bookmarkIndex > 0
+                  ? t('editor.playContinue')
+                  : t('editor.playFromStart')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onTogglePause}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-3.5 py-2 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-amber-500/30"
+                >
+                  {isPaused ? (
+                    <>
+                      <Play className="h-4 w-4 fill-current" />
+                      {t('editor.resume')}
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-4 w-4 fill-current" />
+                      {t('editor.pause')}
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/30 transition hover:bg-rose-500/25"
+                >
+                  <Square className="h-4 w-4 fill-current" />
+                  {t('editor.stop')}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={goNext}
+              className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-900 p-2 text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+            >
+              <SkipForward className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {renderSleepTimerControl()}
+            <button
+              type="button"
+              onClick={onToggleCompactMode}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
+              title={t('editor.miniPlayer')}
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              {t('editor.miniPlayer')}
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="flex flex-1 flex-col overflow-hidden bg-slate-950">
       {/* 作品ヘッダ＆プレイヤーバー */}
@@ -721,6 +887,17 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             title={t('editor.repeatLine')}
           >
             <Repeat1 className="h-3.5 w-3.5" />
+          </button>
+
+          {renderSleepTimerControl()}
+
+          <button
+            type="button"
+            onClick={onToggleCompactMode}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs font-semibold text-slate-400 transition hover:text-slate-200"
+            title={t('editor.miniPlayer')}
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
           </button>
 
           <button

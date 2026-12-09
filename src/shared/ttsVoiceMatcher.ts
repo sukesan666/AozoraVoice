@@ -161,9 +161,15 @@ export function resolveVoiceForLanguage(
         return baseVoiceId;
       }
     }
+    // 選定済みの既定音声が一覧にあればそれを優先する（一覧の並び順で
+    // 意図しない声に飛ばないように。既定が一覧に無い場合だけ先頭一致を使う）
+    const preferred = EDGE_DEFAULT_VOICE_BY_LANG[normLang];
+    if (preferred && voices?.some((v) => v.id === preferred)) {
+      return preferred;
+    }
     const fromList = voices?.find((v) => edgeVoiceMatchesLang(v.id, normLang));
     if (fromList) return fromList.id;
-    return EDGE_DEFAULT_VOICE_BY_LANG[normLang] ?? baseVoiceId;
+    return preferred ?? baseVoiceId;
   }
 
   if (engine === 'voiceger') {

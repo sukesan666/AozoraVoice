@@ -24,28 +24,66 @@ function hasUnquotedTab(line: string): boolean {
   return false;
 }
 
-function parseCsvLine(line: string, delimiter: ',' | '\t'): string[] {
-  const fields: string[] = [];
+/**
+ * CSV/TSV 全体を文字ストリームとして読み、レコード（行）ごとのフィールド配列に分解する。
+ * 引用符で囲まれたフィールド内の改行はレコードの区切りとみなさない
+ * （先に行分割してから解釈すると、改行を含む項目が往復で壊れてしまうため）
+ */
+function splitCsvRecords(text: string, delimiter: ',' | '\t'): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
   let cur = '';
   let inQuote = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  const pushField = () => {
+    row.push(cur.trim());
+    cur = '';
+  };
+  const pushRow = () => {
+    pushField();
+    rows.push(row);
+    row = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (ch === '"') {
-      if (inQuote && line[i + 1] === '"') {
+      if (inQuote && text[i + 1] === '"') {
         cur += '"';
         i++;
       } else {
         inQuote = !inQuote;
       }
     } else if (ch === delimiter && !inQuote) {
-      fields.push(cur.trim());
-      cur = '';
+      pushField();
+    } else if ((ch === '\n' || ch === '\r') && !inQuote) {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      pushRow();
     } else {
       cur += ch;
     }
   }
-  fields.push(cur.trim());
-  return fields;
+  if (cur.length > 0 || row.length > 0) {
+    pushRow();
+  }
+  return rows;
+}
+
+/**
+ * 「#」で始まる説明行を取り除く。引用符の中の改行は行の区切りとみなさず、
+ * 引用符で囲まれた「#始まりの項目」を説明行と誤認しない
+ */
+function stripCommentLines(text: string): string {
+  const kept: string[] = [];
+  let inQuote = false;
+  for (const line of text.split('\n')) {
+    if (!inQuote && line.trim().startsWith('#')) {
+      continue;
+    }
+    kept.push(line);
+    for (const ch of line) {
+      if (ch === '"') inQuote = !inQuote;
+    }
+  }
+  return kept.join('\n');
 }
 
 /**
@@ -165,7 +203,12 @@ export function parseImportedDictionary(rawContent: string): ImportedDictionaryI
 
   // 1. JSON 形式（配列 または { entries: [...] }）
   if (content.startsWith('{') || content.startsWith('[')) {
-    const parsed = JSON.parse(content) as unknown;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw new Error('JSONとして読み取れませんでした。形式を確認してください。');
+    }
     const list = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as { entries?: unknown }).entries)
@@ -186,15 +229,13 @@ export function parseImportedDictionary(rawContent: string): ImportedDictionaryI
   }
 
   // 2. CSV / TSV 形式
-  const lines = content.split(/\r?\n/);
+  const withoutComments = stripCommentLines(content);
+  const firstLine = withoutComments.split(/\r?\n/).find((l) => l.trim()) ?? '';
+  const delimiter: ',' | '\t' = hasUnquotedTab(firstLine) ? '\t' : ',';
+  const rows = splitCsvRecords(withoutComments, delimiter);
   const items: ImportedDictionaryItem[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line || line.startsWith('#')) continue;
-
-    const delimiter: ',' | '\t' = hasUnquotedTab(line) ? '\t' : ',';
-    const cols = parseCsvLine(line, delimiter);
+  for (const cols of rows) {
     const surface = (cols[0] ?? '').trim();
     const reading = (cols[1] ?? '').trim();
     const romaji = (cols[2] ?? '').trim();

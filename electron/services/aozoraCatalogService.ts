@@ -35,6 +35,9 @@ export function parseCsvRows(csvText: string): string[][] {
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  // 引用符が意味を持つのはフィールドの先頭だけ（RFC 4180）。途中の " で
+  // 引用モードに入ってしまうと、以降のカンマや改行を全部飲み込んで行が崩れる
+  let atFieldStart = true;
 
   // BOM除去
   const text = csvText.charCodeAt(0) === 0xfeff ? csvText.slice(1) : csvText;
@@ -56,24 +59,29 @@ export function parseCsvRows(csvText: string): string[][] {
       continue;
     }
 
-    if (ch === '"') {
+    if (ch === '"' && atFieldStart) {
       inQuotes = true;
+      atFieldStart = false;
     } else if (ch === ',') {
       row.push(field);
       field = '';
+      atFieldStart = true;
     } else if (ch === '\r') {
       if (text[i + 1] === '\n') i++;
       row.push(field);
       rows.push(row);
       row = [];
       field = '';
+      atFieldStart = true;
     } else if (ch === '\n') {
       row.push(field);
       rows.push(row);
       row = [];
       field = '';
+      atFieldStart = true;
     } else {
       field += ch;
+      atFieldStart = false;
     }
   }
 
@@ -150,14 +158,16 @@ export function parseAozoraCatalogCsv(csvText: string): AozoraCatalogItem[] {
 
     const existing = workMap.get(workId);
     if (existing) {
-      // 同一作品IDに複数人物（翻訳者など）がいる場合は重複しないよう追記
-      if (author !== '著者不明' && !existing.author.includes(author)) {
+      // 同一作品IDに複数人物（翻訳者など）がいる場合は重複しないよう追記。
+      // 重複判定は区切り単位の完全一致で行う（部分文字列だと「佐藤」が
+      // 「佐藤一郎」に含まれて別人の共著者が消えてしまう）
+      if (author !== '著者不明' && !existing.author.split(' / ').includes(author)) {
         existing.author = `${existing.author} / ${author}`;
       }
-      if (authorReading && !existing.authorReading.includes(authorReading)) {
+      if (authorReading && !existing.authorReading.split(' ').includes(authorReading)) {
         existing.authorReading = `${existing.authorReading} ${authorReading}`.trim();
       }
-      if (authorRomaji && !(existing.authorRomaji ?? '').includes(authorRomaji)) {
+      if (authorRomaji && !(existing.authorRomaji ?? '').split(' / ').includes(authorRomaji)) {
         existing.authorRomaji = existing.authorRomaji
           ? `${existing.authorRomaji} / ${authorRomaji}`
           : authorRomaji;
@@ -354,6 +364,9 @@ export async function syncAozoraCatalog(
 }
 
 const CATALOG_DOWNLOAD_TIMEOUT_MS = 120_000;
+// 公式カタログ（ZIP数MB / CSV数十MB）に対して十分な余裕を持たせた上限
+const MAX_CATALOG_ZIP_BYTES = 128 * 1024 * 1024;
+const MAX_CATALOG_CSV_BYTES = 512 * 1024 * 1024;
 
 async function syncAozoraCatalogInner(
   cacheDir: string,
@@ -388,6 +401,10 @@ async function syncAozoraCatalogInner(
       throw new Error(`青空文庫カタログの取得に失敗しました (HTTP ${res.status})`);
     }
     zipBuf = Buffer.from(await res.arrayBuffer());
+    // 想定外に大きな応答をそのままメモリに載せて展開しないための上限
+    if (zipBuf.byteLength > MAX_CATALOG_ZIP_BYTES) {
+      throw new Error('青空文庫カタログのサイズが想定より大きすぎます。');
+    }
   } catch (err) {
     if (controller.signal.aborted) {
       throw new Error('青空文庫カタログの取得が時間切れになりました。通信環境を確認して、もう一度お試しください。');
@@ -404,6 +421,9 @@ async function syncAozoraCatalogInner(
 
   if (!csvEntry) {
     throw new Error('カタログZIP内にCSVファイルが見つかりませんでした。');
+  }
+  if (csvEntry.header.size > MAX_CATALOG_CSV_BYTES) {
+    throw new Error('カタログCSVのサイズが想定より大きすぎます。');
   }
 
   const csvText = csvEntry.getData().toString('utf-8');

@@ -42,7 +42,10 @@ export function parseAozoraInlineText(raw: string): ParsedPair {
     return rt;
   });
   reading = reading.replace(
-    /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇〆]+)《([^》]+)》/g,
+    // 正式記法では送り仮名を含む親文字には ｜ が必須だが、変換由来のテキストでは
+    // ｜なしで「静か《しずか》」のような形が混ざるため、漢字の後に続くかな
+    // （送り仮名）までと、カタカナだけの親文字も拾う
+    /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇〆]+[\u3040-\u30FF]*|[ァ-ヶー]+)《([^》]+)》/g,
     (_m, base: string, rt: string) => {
       collectedHints.push({ surface: base, reading: rt });
       return rt;
@@ -258,8 +261,11 @@ function splitIntoRawChunks(
 ): Array<{ type: 'narration' | 'dialogue'; text: string }> {
   const results: Array<{ type: 'narration' | 'dialogue'; text: string }> = [];
   let buf = '';
-  let inQuote = false;
-  let quoteCloseChar = '';
+  // 対応する閉じ括弧のスタック。「」の中に「」や『』が入っても、内側が
+  // 閉じるだけでは外側の引用を閉じない（単一フラグだと内側の閉じ括弧で
+  // 外側が閉じたことになり、残りが地の文に化ける）
+  const quoteStack: string[] = [];
+  const inQuote = () => quoteStack.length > 0;
 
   const flush = (type: 'narration' | 'dialogue') => {
     const trimmed = buf.trim();
@@ -272,26 +278,28 @@ function splitIntoRawChunks(
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
 
-    if (!inQuote && (ch === '「' || ch === '『')) {
-      flush('narration');
-      inQuote = true;
-      quoteCloseChar = ch === '「' ? '」' : '』';
+    if (ch === '「' || ch === '『') {
+      if (!inQuote()) {
+        flush('narration');
+      }
+      quoteStack.push(ch === '「' ? '」' : '』');
       buf += ch;
       continue;
     }
 
-    if (inQuote && ch === quoteCloseChar) {
+    if (inQuote() && ch === quoteStack[quoteStack.length - 1]) {
       buf += ch;
-      inQuote = false;
-      quoteCloseChar = '';
-      flush('dialogue');
+      quoteStack.pop();
+      if (!inQuote()) {
+        flush('dialogue');
+      }
       continue;
     }
 
     buf += ch;
 
     // 地の文では句点・感嘆符・疑問符で文を区切る（閉じ括弧の直前でない場合）
-    if (!inQuote && (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?')) {
+    if (!inQuote() && (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?')) {
       const next = text[i + 1];
       if (next !== '」' && next !== '』' && next !== '）' && next !== ')') {
         flush('narration');
@@ -299,7 +307,7 @@ function splitIntoRawChunks(
     }
   }
 
-  flush(inQuote ? 'dialogue' : 'narration');
+  flush(inQuote() ? 'dialogue' : 'narration');
   return results;
 }
 
@@ -326,7 +334,7 @@ export function parseAozoraPlainText(
 
   // 先頭のタイトル・著者および注記説明ブロック（----- で囲まれた箇所）を検出
   const separatorIndices: number[] = [];
-  for (let i = 0; i < Math.min(rawLines.length, 40); i++) {
+  for (let i = 0; i < Math.min(rawLines.length, 100); i++) {
     if (/^-{10,}$/.test(rawLines[i].trim())) {
       separatorIndices.push(i);
     }
@@ -340,6 +348,22 @@ export function parseAozoraPlainText(
     if (!title && headerLines[0]) title = headerLines[0];
     if (!author && headerLines[1]) author = headerLines[1];
     bodyStart = separatorIndices[1] + 1;
+  } else if (separatorIndices.length === 1 && separatorIndices[0] <= 10) {
+    // 区切りが1本だけの形式（他サイト由来など）: 直前が作品名・著者らしい
+    // 短い行だけなら、そこまでをヘッダーとして扱う
+    const headerLines = rawLines
+      .slice(0, separatorIndices[0])
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (
+      headerLines.length >= 1 &&
+      headerLines.length <= 3 &&
+      headerLines.every((l) => l.length <= 60 && !/[。．.!?！？]/.test(l))
+    ) {
+      if (!title && headerLines[0]) title = headerLines[0];
+      if (!author && headerLines[1]) author = headerLines[1];
+      bodyStart = separatorIndices[0] + 1;
+    }
   }
   // 冒頭から作品名が取れなかったときは、ファイル名など代わりの作品名を使う
   if (!title) title = meta?.fallbackTitle || '無題のテキスト';
@@ -371,8 +395,12 @@ export function parseAozoraPlainText(
     const trimmedRaw = rawLine.trim();
     if (!trimmedRaw) continue;
 
-    // 見出し注記がある場合はチャプターとして扱う
-    const isHeading = /［＃[^］]*(見出し|中見出し|大見出し|小見出し)[^］]*］/.test(trimmedRaw);
+    // 見出し注記がある場合はチャプターとして扱う。
+    // ただし「本文中の『見出し』という語への傍点注記」などと区別するため、
+    // 注記が行末にあり、見出し語が注記の動作になっている場合だけを対象にする
+    const isHeading =
+      /［＃(?:[^］]*?(?:は|から))?(?:大見出し|中見出し|小見出し|見出し)[^］]*］$/.test(trimmedRaw) ||
+      /［＃(?:大見出し|中見出し|小見出し|見出し)］$/.test(trimmedRaw);
     const { displayText, readingText, rubyHints } = parseAozoraInlineText(trimmedRaw);
     if (!displayText) continue;
 
@@ -471,6 +499,19 @@ export function parseAozoraXhtml(
   const extractPairFromHtmlFragment = (fragmentHtml: string): ParsedPair => {
     const $frag = cheerio.load(`<div id="root">${fragmentHtml}</div>`);
     const collectedHints: RubyHint[] = [];
+    // 外字は <img class="gaiji" alt="※［＃...］"> で表され、.text() では
+    // 無言で脱落してしまうため、先に alt の文字列へ置き換える
+    // （プレーンテキスト形式の ※［＃...］ 表記と同じ扱いになる）
+    $frag('#root img').each((_, img) => {
+      const $img = $frag(img);
+      const alt = $img.attr('alt') ?? '';
+      // 対象は外字だけ（挿絵などの alt を本文に混ぜない）。alt は HTML として
+      // 解釈されないようエスケープしてから差し込む
+      if ($img.hasClass('gaiji') || alt.startsWith('※')) {
+        const escaped = alt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        $img.replaceWith(escaped);
+      }
+    });
     const $rootDisplay = $frag('#root').clone();
     $rootDisplay.find('rt, rp').remove();
     const displayText = $rootDisplay
@@ -509,7 +550,13 @@ export function parseAozoraXhtml(
   // 見出しタグを特殊トークンで囲む
   mainText.find('h3, h4, h5, .o-midashi, .naka-midashi, .ko-midashi').each((_, el) => {
     const $el = $(el);
-    $el.replaceWith(`\n__HEADING_START__${$el.html() ?? ''}__HEADING_END__\n`);
+    // 見出し内の <br> やソースの改行を残すと、後段の改行分割で開始・終了
+    // マーカーが別々の行に割れて見出し判定に失敗し、マーカー文字列自体が
+    // 本文に混入してしまうため、ここで1行に潰しておく
+    const headingHtml = ($el.html() ?? '')
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/\s*\n\s*/g, ' ');
+    $el.replaceWith(`\n__HEADING_START__${headingHtml}__HEADING_END__\n`);
   });
 
   // ブロック要素・<br> を改行に変換

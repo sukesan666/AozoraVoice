@@ -9,7 +9,8 @@ export function buildCueContent(params: {
   author: string;
   chapters: Array<{ title: string; startMs: number }>;
 }): string {
-  const quote = (s: string) => `"${s.replace(/"/g, "'")}"`;
+  // 改行が混ざると CUE の行構造が壊れるため、空白に潰してから引用する
+  const quote = (s: string) => `"${s.replace(/[\r\n]+/g, ' ').replace(/"/g, "'")}"`;
   const toCueTime = (ms: number) => {
     const clamped = Math.max(0, Math.round(ms));
     const minutes = Math.floor(clamped / 60000);

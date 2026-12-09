@@ -281,6 +281,9 @@ class ResidentLineProcessManager {
     });
     child.on('error', (err) => {
       if (this.proc !== child) return;
+      // 起動失敗も故障として数え、参照を外して後続の exit で二重に数えない
+      this.proc = null;
+      this.consecutiveCrashes += 1;
       this.handleFailure(new Error(`Spawn error: ${err.message}`));
     });
     child.on('exit', (code, signal) => {
@@ -317,19 +320,33 @@ class ResidentLineProcessManager {
     }
 
     while (this.active) {
-      if (this.mode === 'eos') {
-        const match = /(?:^|\r?\n)EOS\r?\n/.exec(this.stdoutBuffer);
-        if (!match) break;
-        const blockEnd = match.index + match[0].length;
-        const block = this.stdoutBuffer.slice(0, blockEnd);
-        this.stdoutBuffer = this.stdoutBuffer.slice(blockEnd);
-        this.active.collected.push(this.parser(block));
-      } else {
-        const nlIdx = this.stdoutBuffer.indexOf('\n');
-        if (nlIdx === -1) break;
-        const line = this.stdoutBuffer.slice(0, nlIdx).trim();
-        this.stdoutBuffer = this.stdoutBuffer.slice(nlIdx + 1);
-        this.active.collected.push(this.parser(line));
+      try {
+        if (this.mode === 'eos') {
+          const match = /(?:^|\r?\n)EOS\r?\n/.exec(this.stdoutBuffer);
+          if (!match) break;
+          const blockEnd = match.index + match[0].length;
+          const block = this.stdoutBuffer.slice(0, blockEnd);
+          this.stdoutBuffer = this.stdoutBuffer.slice(blockEnd);
+          this.active.collected.push(this.parser(block));
+        } else {
+          const nlIdx = this.stdoutBuffer.indexOf('\n');
+          if (nlIdx === -1) break;
+          const line = this.stdoutBuffer.slice(0, nlIdx).trim();
+          this.stdoutBuffer = this.stdoutBuffer.slice(nlIdx + 1);
+          this.active.collected.push(this.parser(line));
+        }
+      } catch (err) {
+        // パーサが落ちたプロセスは出力の対応が信用できないため、再起動して
+        // この要求は失敗として返す（残りの出力が次の要求に混ざらないように）
+        try {
+          this.proc?.kill();
+        } catch {
+          // 無視
+        }
+        this.proc = null;
+        this.consecutiveCrashes += 1;
+        this.handleFailure(err instanceof Error ? err : new Error(String(err)));
+        return;
       }
 
       if (this.active.collected.length < this.active.expectedCount) {
@@ -408,6 +425,10 @@ class ResidentLineProcessManager {
     const timeoutMs = Math.max(this.requestTimeoutMs, next.expectedCount * 300);
     this.activeTimer = setTimeout(() => {
       if (this.active !== next) return;
+      // タイムアウトも故障として数える。数えないと、固まるタイプの故障では
+      // kill したプロセスの exit が参照不一致で捨てられ、上限に永遠に届かず
+      // 再起動と時間切れを繰り返してフォールバックが効かない
+      this.consecutiveCrashes += 1;
       try {
         this.proc?.kill();
       } catch {
@@ -504,12 +525,14 @@ const ginzaManager = new ResidentLineProcessManager({
   readyBanner: '__GINZA_READY__',
   requestTimeoutMs: 60000,
   parser: (line) => {
-    try {
-      const arr = JSON.parse(line) as GenericRawToken[];
-      return Array.isArray(arr) ? arr : [];
-    } catch {
-      return [];
+    // パースできない行を「空の結果」として飲み込むと、行単位プロトコルの
+    // 対応がずれて以降の全行に別行の解析結果が付いてしまう。例外にして
+    // プロセス再起動＋フォールバックに倒す（マネージャ側で処理される）
+    const arr = JSON.parse(line) as GenericRawToken[];
+    if (!Array.isArray(arr)) {
+      throw new Error('GiNZA bridge returned a non-array result.');
     }
+    return arr;
   },
 });
 
@@ -743,7 +766,8 @@ function resolvePythonCommand(): { command: string; prefixArgs: string[] } | nul
       // 無視
     }
   }
-  cachedPythonCmd = null;
+  // 「見つからなかった」はキャッシュしない。アプリ起動後に Python を
+  // インストールした場合に、再起動なしでは二度と検出できなくなるため
   return null;
 }
 

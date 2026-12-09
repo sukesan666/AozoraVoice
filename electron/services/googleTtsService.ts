@@ -27,17 +27,28 @@ export function splitTextForGoogleTts(text: string, maxLen = 180): string[] {
   const chunks: string[] = [];
   let rest = cleaned;
   while (rest.length > maxLen) {
-    const slice = rest.slice(0, maxLen + 1);
     const minBreak = Math.floor(maxLen * 0.45);
     let breakAt = -1;
-    for (let i = slice.length - 1; i >= minBreak; i--) {
-      const ch = slice[i];
+    // 区切り文字は maxLen の内側だけで探す（外側まで含めると、区切りが
+    // ちょうど maxLen の位置にあるときに上限を1文字超えてしまう）
+    for (let i = maxLen - 1; i >= minBreak; i--) {
+      const ch = rest[i];
       if ('。、！？.!?,; 　'.includes(ch)) {
         breakAt = i + 1;
         break;
       }
     }
-    if (breakAt === -1) breakAt = maxLen;
+    if (breakAt === -1) {
+      breakAt = maxLen;
+      // サロゲートペア（非BMPの漢字・絵文字）の途中で割ると、その文字が
+      // 両方の断片で化けるため、ペアごと次の断片に送る
+      const before = rest.charCodeAt(breakAt - 1);
+      const after = rest.charCodeAt(breakAt);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
+        breakAt -= 1;
+      }
+      if (breakAt < 1) breakAt = maxLen;
+    }
     chunks.push(rest.slice(0, breakAt).trim());
     rest = rest.slice(breakAt).trim();
   }
@@ -92,12 +103,24 @@ function transcodeMp3ToWav(mp3Buf: Buffer, speedScale: number): Promise<Buffer> 
 
     const outChunks: Buffer[] = [];
     let stderr = '';
+    // ffmpeg が固まったまま終わらない場合に備えた見張り（kill すれば close で失敗になる）
+    const watchdog = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // 無視
+      }
+    }, 60_000);
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    child.on('error', (err) => reject(err));
+    child.on('error', (err) => {
+      clearTimeout(watchdog);
+      reject(err);
+    });
     child.on('close', (code) => {
+      clearTimeout(watchdog);
       if (code === 0 && outChunks.length > 0) {
         resolve(Buffer.concat(outChunks));
       } else {

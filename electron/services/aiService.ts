@@ -35,19 +35,42 @@ const DEEPL_LANG_CODES: Record<string, string> = {
   pt: 'PT-BR',
 };
 
-let activeAiCancelled = false;
+/**
+ * AIタスク1つ分のキャンセル状態。モジュール共有の単一フラグだと、別タスクの
+ * 開始が実行中タスクのキャンセルを取り消したり、逆に巻き添えにしたりする
+ */
+export interface AiTaskState {
+  cancelled: boolean;
+}
+
+let currentAiTask: AiTaskState | null = null;
+
+/** 実行中の fetch の打ち切り用。キャンセル時にまとめて abort する */
+const inFlightAiRequests = new Set<AbortController>();
+
+function beginAiTask(): AiTaskState {
+  const state: AiTaskState = { cancelled: false };
+  currentAiTask = state;
+  return state;
+}
 
 export function cancelActiveAiTask() {
-  activeAiCancelled = true;
+  if (currentAiTask) {
+    currentAiTask.cancelled = true;
+  }
+  // 応答待ちで固まっているリクエストは、その場で打ち切る
+  for (const controller of inFlightAiRequests) {
+    controller.abort();
+  }
 }
 
 const RETRYABLE_HTTP_STATUS = new Set([429, 500, 502, 503, 504, 524]);
 
-async function sleepCancelable(ms: number): Promise<void> {
+async function sleepCancelable(ms: number, taskState?: AiTaskState): Promise<void> {
   const step = 200;
   let remaining = ms;
   while (remaining > 0) {
-    if (activeAiCancelled) return;
+    if (taskState ? taskState.cancelled : currentAiTask?.cancelled) return;
     await new Promise((r) => setTimeout(r, Math.min(step, remaining)));
     remaining -= step;
   }
@@ -58,7 +81,12 @@ export interface RetryOptions {
   baseDelayMs?: number;
   onRetry?: (attempt: number, maxRetries: number, delayMs: number, reason: string) => void;
   fetchImpl?: typeof fetch;
+  /** キャンセル判定に使うタスク状態。省略時は現在のタスクを見る */
+  taskState?: AiTaskState;
 }
+
+/** AI リクエスト1試行あたりの打ち切り（応答が返らないサーバーで固まらないため） */
+const AI_FETCH_TIMEOUT_MS = 300_000;
 
 /**
  * 503/429など一時エラー時に指数バックオフで自動リトライするfetchラッパー
@@ -71,16 +99,25 @@ export async function fetchWithRetry(
   const maxRetries = options.maxRetries ?? 4;
   const baseDelayMs = options.baseDelayMs ?? 2000;
   const fetchFn = options.fetchImpl ?? fetch;
+  const taskState = options.taskState;
+  const isCancelled = () => (taskState ? taskState.cancelled : (currentAiTask?.cancelled ?? false));
 
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    if (activeAiCancelled) {
+    if (isCancelled()) {
       throw new Error('ユーザーにより処理が中断されました。');
     }
 
+    // 応答が返らないまま固まらないよう、試行ごとに打ち切りを設ける。
+    // キャンセル時は cancelActiveAiTask が全コントローラを abort する。
+    // なおストリーミング応答では、この打ち切りはヘッダ受信までで終わり、
+    // 本文の読み取りは readOpenAiSseStream 側の見張りが担う
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AI_FETCH_TIMEOUT_MS);
+    inFlightAiRequests.add(controller);
     try {
-      const res = await fetchFn(url, init);
+      const res = await fetchFn(url, { ...init, signal: controller.signal });
       if (res.ok || !RETRYABLE_HTTP_STATUS.has(res.status) || attempt === maxRetries) {
         return res;
       }
@@ -103,15 +140,18 @@ export async function fetchWithRetry(
               : `一時エラー (HTTP ${res.status})`;
 
       options.onRetry?.(attempt + 1, maxRetries, delayMs, reason);
-      await sleepCancelable(delayMs);
+      await sleepCancelable(delayMs, taskState);
     } catch (err) {
       lastError = err;
-      if (attempt === maxRetries || activeAiCancelled) {
+      if (attempt === maxRetries || isCancelled()) {
         throw err;
       }
       const delayMs = baseDelayMs * 2 ** attempt;
       options.onRetry?.(attempt + 1, maxRetries, delayMs, 'ネットワーク一時エラー');
-      await sleepCancelable(delayMs);
+      await sleepCancelable(delayMs, taskState);
+    } finally {
+      clearTimeout(timer);
+      inFlightAiRequests.delete(controller);
     }
   }
 
@@ -135,6 +175,11 @@ export function extractJsonFromText<T>(rawText: string): T {
     if (objStart !== -1 && objEnd > objStart) {
       return JSON.parse(candidate.slice(objStart, objEnd + 1)) as T;
     }
+    const arrStart = candidate.indexOf('[');
+    const arrEnd = candidate.lastIndexOf(']');
+    if (arrStart !== -1 && arrEnd > arrStart) {
+      return JSON.parse(candidate.slice(arrStart, arrEnd + 1)) as T;
+    }
     throw new Error('AIからのJSON応答の解析に失敗しました。');
   }
 }
@@ -145,6 +190,7 @@ async function callGeminiJson(
   systemInstruction: string,
   userPrompt: string,
   onRetry?: RetryOptions['onRetry'],
+  taskState?: AiTaskState,
 ): Promise<string> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const res = await fetchWithRetry(
@@ -162,7 +208,7 @@ async function callGeminiJson(
         },
       }),
     },
-    { onRetry },
+    { onRetry, taskState },
   );
 
   if (!res.ok) {
@@ -186,6 +232,7 @@ async function callOpenAiJson(
   systemInstruction: string,
   userPrompt: string,
   onRetry?: RetryOptions['onRetry'],
+  taskState?: AiTaskState,
 ): Promise<string> {
   const res = await fetchWithRetry(
     'https://api.openai.com/v1/chat/completions',
@@ -205,7 +252,7 @@ async function callOpenAiJson(
         ],
       }),
     },
-    { onRetry },
+    { onRetry, taskState },
   );
 
   if (!res.ok) {
@@ -298,7 +345,13 @@ export async function checkLocalAiServer(
 /**
  * OpenAI互換 SSE ストリームから delta.content を結合して取り出す（Cloudflare 524 回避用）
  */
-export async function readOpenAiSseStream(res: Response): Promise<string> {
+/** SSE でデータがこの時間流れてこなければ、止まった接続とみなす */
+const SSE_STALL_TIMEOUT_MS = 120_000;
+
+export async function readOpenAiSseStream(
+  res: Response,
+  taskState?: AiTaskState,
+): Promise<string> {
   if (!res.body) {
     const fallback = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -310,34 +363,65 @@ export async function readOpenAiSseStream(res: Response): Promise<string> {
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';
+  const isCancelled = () => (taskState ? taskState.cancelled : (currentAiTask?.cancelled ?? false));
 
-  while (true) {
-    if (activeAiCancelled) {
-      await reader.cancel().catch(() => {});
-      throw new Error('ユーザーにより処理が中断されました。');
-    }
-    const { done, value } = await reader.read();
-    if (done) break;
+  // reader.read() はデータが来るまで解決しないため、キャンセルと停滞を
+  // 別Promiseで見張って競合させる（そうしないと止まった応答を待ち続ける）
+  let cancelWatch: ReturnType<typeof setInterval> | undefined;
+  const cancelPromise = new Promise<never>((_resolve, reject) => {
+    cancelWatch = setInterval(() => {
+      if (isCancelled()) {
+        reject(new Error('ユーザーにより処理が中断されました。'));
+      }
+    }, 500);
+  });
+  cancelPromise.catch(() => undefined);
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || !line.startsWith('data:')) continue;
-      const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === '[DONE]') continue;
+  try {
+    while (true) {
+      if (isCancelled()) {
+        await reader.cancel().catch(() => {});
+        throw new Error('ユーザーにより処理が中断されました。');
+      }
+      let stallTimer: ReturnType<typeof setTimeout> | undefined;
+      const stallPromise = new Promise<never>((_resolve, reject) => {
+        stallTimer = setTimeout(() => {
+          reject(new Error('AIサーバーからの応答が途絶えました。'));
+        }, SSE_STALL_TIMEOUT_MS);
+      });
+      stallPromise.catch(() => undefined);
+      let done: boolean;
+      let value: Uint8Array | undefined;
       try {
-        const parsed = JSON.parse(dataStr) as {
-          choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
-        };
-        const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
-        if (delta) content += delta;
-      } catch {
-        // 不完全な行は無視
+        ({ done, value } = await Promise.race([reader.read(), cancelPromise, stallPromise]));
+      } finally {
+        if (stallTimer) clearTimeout(stallTimer);
+      }
+      if (done) break;
+      if (!value) continue;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(dataStr) as {
+            choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+          };
+          const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
+          if (delta) content += delta;
+        } catch {
+          // 不完全な行は無視
+        }
       }
     }
+  } finally {
+    if (cancelWatch) clearInterval(cancelWatch);
   }
 
   return content;
@@ -350,6 +434,7 @@ async function callLocalOpenAiJson(
   systemInstruction: string,
   userPrompt: string,
   onRetry?: RetryOptions['onRetry'],
+  taskState?: AiTaskState,
 ): Promise<string> {
   const { v1Base } = normalizeLocalAiUrls(rawBaseUrl);
   const endpoint = `${v1Base}/chat/completions`;
@@ -386,7 +471,7 @@ async function callLocalOpenAiJson(
         headers,
         body: JSON.stringify(body),
       },
-      { onRetry, maxRetries: 3, baseDelayMs: 3000 },
+      { onRetry, maxRetries: 3, baseDelayMs: 3000, taskState },
     );
   };
 
@@ -403,7 +488,7 @@ async function callLocalOpenAiJson(
   const contentType = res.headers.get('content-type') ?? '';
   let text: string;
   if (contentType.includes('text/event-stream')) {
-    text = await readOpenAiSseStream(res);
+    text = await readOpenAiSseStream(res, taskState);
   } else {
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -422,6 +507,7 @@ async function callLlmJson(
   systemInstruction: string,
   userPrompt: string,
   onRetry?: RetryOptions['onRetry'],
+  taskState?: AiTaskState,
 ): Promise<string> {
   if (secrets.llmProvider === 'local') {
     return callLocalOpenAiJson(
@@ -431,6 +517,7 @@ async function callLlmJson(
       systemInstruction,
       userPrompt,
       onRetry,
+      taskState,
     );
   }
 
@@ -444,6 +531,7 @@ async function callLlmJson(
       systemInstruction,
       userPrompt,
       onRetry,
+      taskState,
     );
   }
 
@@ -456,6 +544,7 @@ async function callLlmJson(
     systemInstruction,
     userPrompt,
     onRetry,
+    taskState,
   );
 }
 
@@ -506,7 +595,7 @@ export async function runAutoCast(
   onProgress: (ev: AiTaskProgressEvent) => void,
   targetLang?: string,
 ): Promise<AutoCastResult> {
-  activeAiCancelled = false;
+  const taskState = beginAiTask();
 
   const dialogueIndices = doc.lines.filter((l) => l.type === 'dialogue').map((l) => l.index);
   if (dialogueIndices.length === 0) {
@@ -549,7 +638,7 @@ export async function runAutoCast(
   ].join('\n');
 
   for (let start = 0; start < doc.lines.length; start += CHUNK_SIZE) {
-    if (activeAiCancelled) {
+    if (taskState.cancelled) {
       return {
         characters: Array.from(knownCharacters.values()),
         assignments,
@@ -600,7 +689,7 @@ export async function runAutoCast(
         total: doc.lines.length,
         message: `${reason}のため ${Math.round(delayMs / 1000)}秒後に再試行します (${attempt}/${max})...`,
       });
-    });
+    }, taskState);
     const parsed = extractJsonFromText<CastChunkResponse>(raw);
 
     for (const ch of parsed.characters ?? []) {
@@ -671,6 +760,7 @@ async function translateBatchWithDeepL(
   texts: string[],
   targetLang: string,
   onRetry?: RetryOptions['onRetry'],
+  taskState?: AiTaskState,
 ): Promise<string[]> {
   const isFree = apiKey.trim().endsWith(':fx');
   const endpoint = isFree
@@ -692,7 +782,7 @@ async function translateBatchWithDeepL(
         target_lang: deeplTarget,
       }),
     },
-    { onRetry },
+    { onRetry, taskState },
   );
 
   if (!res.ok) {
@@ -716,7 +806,7 @@ export async function runTranslateDocument(
   secrets: ResolvedAiSecrets,
   onProgress: (ev: AiTaskProgressEvent) => void,
 ): Promise<TranslateDocumentResult> {
-  activeAiCancelled = false;
+  const taskState = beginAiTask();
   const { document: doc, targetLang, onlyMissing = true } = req;
 
   const targetLines = doc.lines.filter(
@@ -774,7 +864,7 @@ export async function runTranslateDocument(
       2,
     );
 
-    const raw = await callLlmJson(llmSecrets, systemPrompt, userPrompt, notifyRetry);
+    const raw = await callLlmJson(llmSecrets, systemPrompt, userPrompt, notifyRetry, taskState);
     try {
       const parsed = extractJsonFromText<TranslateChunkResponse>(raw);
       let added = 0;
@@ -795,10 +885,10 @@ export async function runTranslateDocument(
       }
     } catch (parseErr) {
       // JSONパース失敗・空応答時はチャンクを半分に割って自動復旧を試みる
-      if (chunk.length > 1 && !activeAiCancelled) {
+      if (chunk.length > 1 && !taskState.cancelled) {
         const mid = Math.ceil(chunk.length / 2);
         await translateLlmChunkWithSplit(chunk.slice(0, mid), notifyRetry);
-        if (!activeAiCancelled) {
+        if (!taskState.cancelled) {
           await translateLlmChunkWithSplit(chunk.slice(mid), notifyRetry);
         }
         return;
@@ -808,7 +898,7 @@ export async function runTranslateDocument(
   };
 
   for (let i = 0; i < targetLines.length; i += CHUNK_SIZE) {
-    if (activeAiCancelled) {
+    if (taskState.cancelled) {
       return {
         translations,
         targetLang,
@@ -844,7 +934,15 @@ export async function runTranslateDocument(
           chunk.map((l) => l.displayText),
           targetLang,
           notifyRetry,
+          taskState,
         );
+        // DeepL が送った分より少ない訳文を返した場合、位置対応が信用できない。
+        // 黙って欠けたまま成功扱いにせず、エラーとして部分保存・再開に倒す
+        if (out.length !== chunk.length) {
+          throw new Error(
+            `DeepL の応答件数が一致しませんでした（${out.length}/${chunk.length}件）。`,
+          );
+        }
         chunk.forEach((line, idx) => {
           if (out[idx]) translations[line.index] = out[idx];
         });
@@ -867,7 +965,7 @@ export async function runTranslateDocument(
     }
 
     // 次のチャンクへ進む前に軽いクールダウンを挟み、レート制限・混雑エラーを予防
-    if (i + CHUNK_SIZE < targetLines.length && !activeAiCancelled) {
+    if (i + CHUNK_SIZE < targetLines.length && !taskState.cancelled) {
       await sleepCancelable(CHUNK_COOLDOWN_MS);
     }
   }
@@ -904,7 +1002,7 @@ export async function runSuggestReadings(
   secrets: ResolvedAiSecrets,
   onProgress: (ev: AiTaskProgressEvent) => void,
 ): Promise<SuggestReadingsResult> {
-  activeAiCancelled = false;
+  const taskState = beginAiTask();
 
   const KANJI_RE = /[\u4E00-\u9FFF\u3400-\u4DBF々ヶ〇]/;
   const candidateLines = doc.lines.filter((l) => KANJI_RE.test(l.displayText));
@@ -939,7 +1037,7 @@ export async function runSuggestReadings(
   ].join('\n');
 
   for (let start = 0; start < targetLines.length; start += CHUNK_SIZE) {
-    if (activeAiCancelled) {
+    if (taskState.cancelled) {
       return { entries: Array.from(foundMap.values()), cancelled: true };
     }
 
@@ -971,7 +1069,7 @@ export async function runSuggestReadings(
         total: targetLines.length,
         message: `${reason}のため ${Math.round(delayMs / 1000)}秒後に再試行します (${attempt}/${max})...`,
       });
-    });
+    }, taskState);
 
     const parsed = extractJsonFromText<SuggestReadingsChunkResponse>(raw);
     for (const item of parsed.entries ?? []) {

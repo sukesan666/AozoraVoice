@@ -20,6 +20,8 @@ interface AozoraBrowserModalProps {
   open: boolean;
   onClose: () => void;
   onSelectUrl: (url: string) => void;
+  /** 作品の読み込み中は選択を受け付けない（読み込みの競合防止） */
+  loadingDoc?: boolean;
 }
 
 const KANA_GROUPS: Array<{ rowLabel: string; chars: string[] }> = [
@@ -54,6 +56,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   open,
   onClose,
   onSelectUrl,
+  loadingDoc = false,
 }) => {
   const { locale, t } = useI18n();
   const showRomaji = locale !== 'ja';
@@ -229,6 +232,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   const pickBestUrl = (item: AozoraCatalogItem) => item.xhtmlUrl || item.textZipUrl || item.cardUrl;
 
   const handlePickWork = (item: AozoraCatalogItem) => {
+    if (loadingDoc) return;
     onSelectUrl(pickBestUrl(item));
     onClose();
   };

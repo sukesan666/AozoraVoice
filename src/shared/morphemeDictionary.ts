@@ -19,6 +19,7 @@ const DIGRAPH_MAP: Record<string, string> = {
   てぃ: 'ti', でぃ: 'di', とぅ: 'tu', どぅ: 'du',
   うぃ: 'wi', うぇ: 'we', うぉ: 'wo',
   ゔぁ: 'va', ゔぃ: 'vi', ゔぇ: 've', ゔぉ: 'vo',
+  くゎ: 'kwa', ぐゎ: 'gwa',
 };
 
 const MONOGRAPH_MAP: Record<string, string> = {
@@ -40,6 +41,7 @@ const MONOGRAPH_MAP: Record<string, string> = {
   ゔ: 'vu',
   ぁ: 'a', ぃ: 'i', ぅ: 'u', ぇ: 'e', ぉ: 'o',
   ゃ: 'ya', ゅ: 'yu', ょ: 'yo',
+  ゎ: 'wa', ゕ: 'ka', ゖ: 'ke',
 };
 
 export function katakanaToHiragana(str: string): string {
@@ -290,12 +292,36 @@ export function applyDictionaryToMorphemes(
     const origHiragana = coveredTokens.map((t) => t.hiragana).join('');
     const origRomaji = coveredTokens.map((t) => t.romaji).join('');
 
-    const hiragana = readingTrimmed ? katakanaToHiragana(readingTrimmed) : origHiragana;
+    // マッチがトークンの途中までしか覆っていない場合、切り離した前後の
+    // ピースの読みまで統合トークンに含めると読みが二重になるため差し引く
+    // （例: トークン「メロスは」に「メロス」だけを当てると「めろすは＋は」になる）
+    let coveredHiragana = origHiragana;
+    if (prefixPiece && coveredHiragana.startsWith(prefixPiece.hiragana)) {
+      coveredHiragana = coveredHiragana.slice(prefixPiece.hiragana.length);
+    }
+    if (suffixPiece && coveredHiragana.endsWith(suffixPiece.token.hiragana)) {
+      coveredHiragana = coveredHiragana.slice(
+        0,
+        coveredHiragana.length - suffixPiece.token.hiragana.length,
+      );
+    }
+    let coveredRomaji = origRomaji;
+    if (prefixPiece && coveredRomaji.startsWith(prefixPiece.romaji)) {
+      coveredRomaji = coveredRomaji.slice(prefixPiece.romaji.length);
+    }
+    if (suffixPiece && coveredRomaji.endsWith(suffixPiece.token.romaji)) {
+      coveredRomaji = coveredRomaji.slice(
+        0,
+        coveredRomaji.length - suffixPiece.token.romaji.length,
+      );
+    }
+
+    const hiragana = readingTrimmed ? katakanaToHiragana(readingTrimmed) : coveredHiragana;
     const romaji = romajiTrimmed
       ? romajiTrimmed
       : readingTrimmed
         ? kanaToHepburnRomajiSimple(readingTrimmed)
-        : origRomaji;
+        : coveredRomaji;
 
     result.push({
       surface: entry.surface,

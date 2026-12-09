@@ -189,6 +189,9 @@ export class SudachiProcessManager {
 
     child.on('error', (err) => {
       if (this.proc !== child) return;
+      // 起動失敗も故障として数え、参照を外して後続の exit で二重に数えない
+      this.proc = null;
+      this.consecutiveCrashes += 1;
       this.handleProcessFailure(new Error(`Sudachi spawn error: ${err.message}`));
     });
 
@@ -272,6 +275,10 @@ export class SudachiProcessManager {
     const timeoutMs = Math.max(this.requestTimeoutMs, next.expectedCount * 150);
     this.activeTimer = setTimeout(() => {
       if (this.active !== next) return;
+      // タイムアウトも故障として数える。数えないと、固まるタイプの故障では
+      // kill したプロセスの exit が参照不一致で捨てられ、上限に永遠に届かず
+      // 再起動と時間切れを繰り返してフォールバックが効かない
+      this.consecutiveCrashes += 1;
       // タイムアウト時はプロセスを強制再起動
       try {
         this.proc?.kill();

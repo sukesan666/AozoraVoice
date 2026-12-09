@@ -5,6 +5,52 @@ import type { AudioCacheClearResult, AudioCacheStats } from '../../src/shared/ty
 /** 音声キャッシュは行ごとの WAV ファイル。保存途中で止まったときの一時ファイル（.tmp）も対象にする */
 const CACHE_FILE_PATTERN = /\.(wav|tmp)$/i;
 
+/** キャッシュの自動間引き上限。これを超えた分は古いものから消す */
+export const MAX_AUDIO_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+
+/**
+ * キャッシュの合計が上限を超えていたら、更新時刻の古いファイルから削除する。
+ * 書き出し中の一時ファイルを消さないよう、直近1分以内に触られたものは対象外。
+ */
+export async function pruneAudioCache(
+  dir: string,
+  maxBytes: number = MAX_AUDIO_CACHE_BYTES,
+): Promise<void> {
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return;
+  }
+  const files: Array<{ filePath: string; size: number; mtimeMs: number }> = [];
+  let totalBytes = 0;
+  for (const name of names) {
+    if (!CACHE_FILE_PATTERN.test(name)) continue;
+    const filePath = path.join(dir, name);
+    try {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile()) continue;
+      files.push({ filePath, size: stat.size, mtimeMs: stat.mtimeMs });
+      totalBytes += stat.size;
+    } catch {
+      // 読み取れないファイルは数えない
+    }
+  }
+  if (totalBytes <= maxBytes) return;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  const now = Date.now();
+  for (const file of files) {
+    if (totalBytes <= maxBytes) break;
+    if (now - file.mtimeMs < 60_000) continue;
+    try {
+      await fs.unlink(file.filePath);
+      totalBytes -= file.size;
+    } catch {
+      // 削除できなかったファイルは次の機会に任せる
+    }
+  }
+}
+
 /**
  * 音声キャッシュの件数と合計サイズを返す。フォルダがなければ 0 を返す。
  */

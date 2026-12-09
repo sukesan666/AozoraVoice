@@ -114,12 +114,24 @@ function transcodeMp3BufferToWav(mp3Buf: Buffer): Promise<Buffer> {
     const outChunks: Buffer[] = [];
     let stderr = '';
 
+    // ffmpeg が固まったまま終わらない場合に備えた見張り（kill すれば close で失敗になる）
+    const watchdog = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // 無視
+      }
+    }, 60_000);
     child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    child.on('error', (err) => reject(err));
+    child.on('error', (err) => {
+      clearTimeout(watchdog);
+      reject(err);
+    });
     child.on('close', (code) => {
+      clearTimeout(watchdog);
       if (code === 0 && outChunks.length > 0) {
         resolve(Buffer.concat(outChunks));
       } else {

@@ -27,6 +27,7 @@ import type {
   SaveAiSettingsRequest,
   SavedBookProject,
   ScriptLine,
+  SleepTimerMode,
   SuggestedReadingEntry,
   TtsEngineStatus,
   TtsVoiceOption,
@@ -378,6 +379,9 @@ export default function App() {
 
   const [document, setDocument] = useState<AozoraDocument | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
+  // 読み込みの連番。複数の読み込みが重なった場合、古い方の結果で新しい方を
+  // 上書きしない（完了順ではなく開始順で最後のものを採用する）ための印
+  const loadSeqRef = useRef(0);
   const [errorMessage, setErrorMessage] = useState<NoticePayload>(null);
   const [infoMessage, setInfoMessage] = useState<NoticePayload>(null);
   const [errorCountdown, setErrorCountdown] = useState<number>(10);
@@ -455,15 +459,33 @@ export default function App() {
   const [repeatSingleLine, setRepeatSingleLine] = useState(false);
   const [bookmarkIndex, setBookmarkIndex] = useState<number | null>(null);
 
+  // ミニプレイヤー（コンパクト表示）
+  const [compactMode, setCompactMode] = useState(false);
+
+  // スリープタイマー（'off' / 'chapter' / 分数）と残り秒数表示
+  const [sleepTimerMode, setSleepTimerModeState] = useState<SleepTimerMode>('off');
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+
   // 再生制御用 Ref
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playSessionRef = useRef(0);
   const pauseTimerRef = useRef<number | null>(null);
   const pendingNextIndexRef = useRef<number | null>(null);
   const pausedNextIndexRef = useRef<number | null>(null);
+  // 再生のために音声合成が進行中かどうかと、合成中に一時停止が押されたかどうか
+  const synthesizingForPlaybackRef = useRef(false);
+  const pauseDuringSynthesisRef = useRef(false);
   // 「間」の待ち時間のあとに続けて再生するかどうか（1行だけのリピートでは false）
   const pendingContinuousRef = useRef(true);
   const pausedContinuousRef = useRef(true);
+  // スリープタイマー用 Ref（非同期の再生ループから参照する）
+  const sleepDeadlineRef = useRef<number | null>(null);
+  const sleepChapterIndexRef = useRef<number | null>(null);
+  const sleepFadeFactorRef = useRef(1);
+  const sleepTickIntervalRef = useRef<number | null>(null);
+  const sleepFadeIntervalRef = useRef<number | null>(null);
+  const sleepHadPlaybackRef = useRef(false);
+  const sleepDocIdRef = useRef<string | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightAudioRef = useRef<Map<string, Promise<string>>>(new Map());
   const MAX_AUDIO_CACHE_SIZE = 150;
@@ -769,6 +791,7 @@ export default function App() {
     const initialUrl = engineUrlsRef.current[initialEngine] ?? DEFAULT_ENGINE_URLS[initialEngine];
     void refreshEngine(initialEngine, initialUrl);
     void (async () => {
+      const restoreSeq = ++loadSeqRef.current;
       setLoadingDoc(true);
       try {
         const [ai, libs] = await Promise.all([
@@ -777,6 +800,8 @@ export default function App() {
         ]);
         setAiSettings(ai);
         setLibraryBooks(libs);
+        // 復元より後にユーザーの読み込みが始まっていたら、そちらに譲る
+        if (restoreSeq !== loadSeqRef.current) return;
 
         const lastBook = loadLastOpenedBook();
         let restored = false;
@@ -784,6 +809,7 @@ export default function App() {
         if (lastBook?.kind === 'library' && libs.some((b) => b.id === lastBook.id)) {
           try {
             const project = await window.aozoraApi.loadLibraryBook(lastBook.id);
+            if (restoreSeq !== loadSeqRef.current) return;
             setDocument(project.document);
             const rawBm =
               typeof project.lastLineIndex === 'number'
@@ -814,6 +840,7 @@ export default function App() {
         } else if (lastBook?.kind === 'url') {
           try {
             const doc = await window.aozoraApi.loadFromUrl(lastBook.url);
+            if (restoreSeq !== loadSeqRef.current) return;
             setDocument(doc);
             setBookDictionary(loadBookDictionaryForDoc(doc));
             const urlBm = loadBookmarkForDoc(doc);
@@ -826,6 +853,7 @@ export default function App() {
 
         if (!restored) {
           const demo = await window.aozoraApi.loadBuiltInDemo();
+          if (restoreSeq !== loadSeqRef.current) return;
           setDocument(demo);
           setBookDictionary(loadBookDictionaryForDoc(demo));
           const demoBm = loadBookmarkForDoc(demo);
@@ -836,7 +864,9 @@ export default function App() {
       } catch {
         // 初期化失敗時は空のままにする
       } finally {
-        setLoadingDoc(false);
+        if (restoreSeq === loadSeqRef.current) {
+          setLoadingDoc(false);
+        }
       }
     })();
 
@@ -869,7 +899,128 @@ export default function App() {
     setIsPaused(false);
     setSynthesizingIndex(null);
     setPlayingIndex(null);
+    synthesizingForPlaybackRef.current = false;
+    pauseDuringSynthesisRef.current = false;
   }, []);
+
+  // スリープタイマーを解除し、フェード途中なら音量を元に戻す
+  const clearSleepTimer = useCallback(() => {
+    if (sleepTickIntervalRef.current !== null) {
+      window.clearInterval(sleepTickIntervalRef.current);
+      sleepTickIntervalRef.current = null;
+    }
+    if (sleepFadeIntervalRef.current !== null) {
+      window.clearInterval(sleepFadeIntervalRef.current);
+      sleepFadeIntervalRef.current = null;
+    }
+    sleepDeadlineRef.current = null;
+    sleepChapterIndexRef.current = null;
+    sleepFadeFactorRef.current = 1;
+    if (audioRef.current) {
+      audioRef.current.volume = 1;
+    }
+    setSleepRemainingSec(null);
+    setSleepTimerModeState('off');
+  }, []);
+
+  // 指定ミリ秒かけて音量を 0 までフェードさせ、終わったら再生を止める
+  const beginSleepFade = useCallback(
+    (durationMs: number) => {
+      if (sleepFadeIntervalRef.current !== null) return;
+      const startedAt = Date.now();
+      const fromFactor = sleepFadeFactorRef.current;
+      sleepFadeIntervalRef.current = window.setInterval(() => {
+        const ratio = Math.min(1, (Date.now() - startedAt) / Math.max(1, durationMs));
+        const factor = fromFactor * (1 - ratio);
+        sleepFadeFactorRef.current = factor;
+        if (audioRef.current) {
+          audioRef.current.volume = factor;
+        }
+        if (ratio >= 1) {
+          clearSleepTimer();
+          stopPlayback();
+        }
+      }, 100);
+    },
+    [clearSleepTimer, stopPlayback],
+  );
+
+  const handleSleepTimerChange = useCallback(
+    (mode: SleepTimerMode) => {
+      clearSleepTimer();
+      if (mode === 'off') return;
+      setSleepTimerModeState(mode);
+      if (typeof mode === 'number') {
+        // 分指定: 締切時刻を持ち、残り10秒からフェードアウトを始める
+        const deadline = Date.now() + mode * 60_000;
+        sleepDeadlineRef.current = deadline;
+        setSleepRemainingSec(mode * 60);
+        let lastShownSec = mode * 60;
+        sleepTickIntervalRef.current = window.setInterval(() => {
+          const remainingMs = deadline - Date.now();
+          const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
+          // 表示が変わるときだけ state を更新する。250ms のたびに更新すると、
+          // 残り時間の表示は1秒単位でしか変わらないのに画面全体が再描画され続ける
+          if (remainingSec !== lastShownSec) {
+            lastShownSec = remainingSec;
+            setSleepRemainingSec(remainingSec);
+          }
+          if (remainingMs <= 0) {
+            clearSleepTimer();
+            stopPlayback();
+          } else if (remainingMs <= 10_000) {
+            beginSleepFade(remainingMs);
+          }
+        }, 250);
+      } else {
+        // 'chapter': いま再生中（または続きから再生する位置）の章を記録し、
+        // 連続再生が次の章の行へ進むタイミングで playLineCore 側が止める
+        const doc = documentRef.current;
+        const idx = playingIndexRef.current ?? bookmarkIndexRef.current ?? 0;
+        sleepChapterIndexRef.current = doc?.lines[idx]?.chapterIndex ?? 0;
+      }
+    },
+    [beginSleepFade, clearSleepTimer, stopPlayback],
+  );
+
+  // 再生が完全に終わったら（手動停止・最終行まで再生・作品の切り替えなど）
+  // スリープタイマーも一緒に解除する
+  useEffect(() => {
+    if (isContinuousPlaying || playingIndex !== null) {
+      sleepHadPlaybackRef.current = true;
+    } else if (sleepHadPlaybackRef.current) {
+      sleepHadPlaybackRef.current = false;
+      if (sleepTimerMode !== 'off') {
+        clearSleepTimer();
+      }
+    }
+  }, [isContinuousPlaying, playingIndex, sleepTimerMode, clearSleepTimer]);
+
+  // アンマウント時にタイマーを残さない
+  useEffect(() => {
+    return () => {
+      if (sleepTickIntervalRef.current !== null) {
+        window.clearInterval(sleepTickIntervalRef.current);
+      }
+      if (sleepFadeIntervalRef.current !== null) {
+        window.clearInterval(sleepFadeIntervalRef.current);
+      }
+    };
+  }, []);
+
+  // 作品が切り替わったら、前の作品の章を指したままの「章の終わり」タイマーは解除する
+  // （章番号は作品ごとに意味が違うため。分数指定のタイマーは作品に依らないので継続する）
+  const currentSleepDocId = document?.id ?? null;
+  useEffect(() => {
+    if (
+      sleepDocIdRef.current !== null &&
+      currentSleepDocId !== sleepDocIdRef.current &&
+      sleepChapterIndexRef.current !== null
+    ) {
+      clearSleepTimer();
+    }
+    sleepDocIdRef.current = currentSleepDocId;
+  }, [currentSleepDocId, clearSleepTimer]);
 
   const handleSelectEngine = useCallback(
     (nextEngine: TtsEngineId) => {
@@ -1005,12 +1156,29 @@ export default function App() {
       }
 
       const line = doc.lines[index];
+
+      // スリープタイマー（章の終わり）: 連続再生が次の章の行へ進むなら、鳴らさずに停止する
+      if (
+        continuous &&
+        sleepChapterIndexRef.current !== null &&
+        line.chapterIndex > sleepChapterIndexRef.current
+      ) {
+        clearSleepTimer();
+        stopPlayback();
+        return;
+      }
+
       setSynthesizingIndex(index);
+      synthesizingForPlaybackRef.current = true;
+      pauseDuringSynthesisRef.current = false;
 
       try {
         const audioUrl = await getOrSynthesizeAudioUrl(line);
         if (sessionId !== playSessionRef.current) return;
 
+        synthesizingForPlaybackRef.current = false;
+        const pauseRequested = pauseDuringSynthesisRef.current;
+        pauseDuringSynthesisRef.current = false;
         setSynthesizingIndex(null);
         setPlayingIndex(index);
         setBookmarkIndex(index);
@@ -1030,6 +1198,12 @@ export default function App() {
               : line.isParagraphEnd
                 ? settings.pauseParagraphMs
                 : settings.pauseSentenceMs;
+          if (pauseRequested) {
+            pausedNextIndexRef.current = index + 1;
+            pausedContinuousRef.current = true;
+            setIsPaused(true);
+            return;
+          }
           pendingNextIndexRef.current = index + 1;
           pendingContinuousRef.current = true;
           pauseTimerRef.current = window.setTimeout(() => {
@@ -1053,6 +1227,8 @@ export default function App() {
 
         const audio = new Audio(audioUrl);
         audioRef.current = audio;
+        // スリープタイマーのフェード中は、新しい行の音声にも現在の音量係数を引き継ぐ
+        audio.volume = sleepFadeFactorRef.current;
 
         audio.onended = () => {
           if (sessionId !== playSessionRef.current) return;
@@ -1099,7 +1275,13 @@ export default function App() {
           stopPlayback();
         };
 
-        await audio.play();
+        if (pauseRequested) {
+          // 合成中に一時停止が押されていたため、再生を始めずに
+          // 一時停止状態で待つ（再開は通常の一時停止解除でこの音声から）
+          setIsPaused(true);
+        } else {
+          await audio.play();
+        }
       } catch (err) {
         if (sessionId !== playSessionRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -1111,7 +1293,7 @@ export default function App() {
         stopPlayback();
       }
     },
-    [getOrSynthesizeAudioUrl, stopPlayback],
+    [clearSleepTimer, getOrSynthesizeAudioUrl, stopPlayback],
   );
 
   const handlePlaySingleLine = useCallback(
@@ -1129,6 +1311,12 @@ export default function App() {
       stopPlayback();
       const sessionId = playSessionRef.current;
       setErrorMessage(null);
+      // 「章の終わりで停止」は、再生を始めた行の章を基準にする
+      // （タイマーを設定したあとで別の章から再生しても、いきなり止まらないようにする）
+      if (sleepChapterIndexRef.current !== null) {
+        sleepChapterIndexRef.current =
+          documentRef.current?.lines[startIndex]?.chapterIndex ?? sleepChapterIndexRef.current;
+      }
       setIsContinuousPlaying(true);
       setIsPaused(false);
       void playLineCore(startIndex, true, sessionId);
@@ -1154,6 +1342,13 @@ export default function App() {
       pausedNextIndexRef.current = null;
       setIsPaused(false);
       void playLineCore(nextIndex, pausedContinuousRef.current, playSessionRef.current);
+      return;
+    }
+
+    // 音声合成中（再生開始前）は、合成完了時点で止まるよう要求だけを立てる
+    if (synthesizingForPlaybackRef.current) {
+      pauseDuringSynthesisRef.current = !pauseDuringSynthesisRef.current;
+      setIsPaused(pauseDuringSynthesisRef.current);
       return;
     }
 
@@ -1221,6 +1416,49 @@ export default function App() {
     };
     window.addEventListener('keydown', onPlaybackKeyDown);
     return () => window.removeEventListener('keydown', onPlaybackKeyDown);
+  }, [handlePlaySingleLine, handleStartContinuous, handleTogglePause]);
+
+  // メディアキーは読み上げ中（一時停止中を含む）だけ受け取り、止まっているときは他のアプリに譲る
+  const mediaKeysActive = isContinuousPlaying || playingIndex !== null || synthesizingIndex !== null;
+  useEffect(() => {
+    window.aozoraApi?.setMediaKeysActive?.(mediaKeysActive);
+  }, [mediaKeysActive]);
+
+  // キーボードのメディアキー（メインプロセスの globalShortcut から転送される）
+  useEffect(() => {
+    const off = window.aozoraApi?.onMediaKey?.((action) => {
+      // モーダル表示中はキーボードショートカットと同じく再生操作に使わない
+      // （メディアキーは他アプリ操作中でも届くため、画面の裏で再生が始まるのを防ぐ）
+      if (window.document.querySelector('[data-modal="true"]')) return;
+      const doc = documentRef.current;
+      if (!doc || doc.lines.length === 0) return;
+      if (action === 'play-pause') {
+        if (isContinuousPlayingRef.current || playingIndexRef.current !== null) {
+          handleTogglePause();
+        } else {
+          handleStartContinuous(bookmarkIndexRef.current ?? 0);
+        }
+      } else if (action === 'next') {
+        const cur = playingIndexRef.current ?? bookmarkIndexRef.current ?? -1;
+        const nextIdx = Math.min(doc.lines.length - 1, cur + 1);
+        if (isContinuousPlayingRef.current) {
+          handleStartContinuous(nextIdx);
+        } else {
+          handlePlaySingleLine(nextIdx);
+        }
+      } else {
+        const cur = playingIndexRef.current ?? bookmarkIndexRef.current ?? 0;
+        const prevIdx = Math.max(0, cur - 1);
+        if (isContinuousPlayingRef.current) {
+          handleStartContinuous(prevIdx);
+        } else {
+          handlePlaySingleLine(prevIdx);
+        }
+      }
+    });
+    return () => {
+      off?.();
+    };
   }, [handlePlaySingleLine, handleStartContinuous, handleTogglePause]);
 
   // Phase 3 & 4 ハンドラ
@@ -1514,50 +1752,65 @@ export default function App() {
 
   const handleLoadUrl = (url: string) => {
     guardUnsaved(async () => {
+      const seq = ++loadSeqRef.current;
       stopPlayback();
       setLoadingDoc(true);
       setErrorMessage(null);
       try {
         const doc = await window.aozoraApi.loadFromUrl(url);
+        if (seq !== loadSeqRef.current) return;
         resetForNewDocument(doc, false);
         saveLastOpenedBook({ kind: 'url', url });
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorMessage(err instanceof Error ? err.message : 'URLの読み込みに失敗しました。');
       } finally {
-        setLoadingDoc(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingDoc(false);
+        }
       }
     });
   };
 
   const handleLoadLocalFile = () => {
     guardUnsaved(async () => {
+      const seq = ++loadSeqRef.current;
       stopPlayback();
       setLoadingDoc(true);
       setErrorMessage(null);
       try {
         const doc = await window.aozoraApi.loadLocalFile();
+        if (seq !== loadSeqRef.current) return;
         if (doc) resetForNewDocument(doc, false);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorMessage(err instanceof Error ? err.message : 'ファイルの読み込みに失敗しました。');
       } finally {
-        setLoadingDoc(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingDoc(false);
+        }
       }
     });
   };
 
   const handleLoadDemo = () => {
     guardUnsaved(async () => {
+      const seq = ++loadSeqRef.current;
       stopPlayback();
       setLoadingDoc(true);
       setErrorMessage(null);
       try {
         const doc = await window.aozoraApi.loadBuiltInDemo();
+        if (seq !== loadSeqRef.current) return;
         resetForNewDocument(doc, false);
         saveLastOpenedBook({ kind: 'demo' });
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorMessage(err instanceof Error ? err.message : 'デモの読み込みに失敗しました。');
       } finally {
-        setLoadingDoc(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingDoc(false);
+        }
       }
     });
   };
@@ -1565,11 +1818,13 @@ export default function App() {
   const handleOpenLibraryBook = (id: string) => {
     if (id === document?.id && !hasUnsavedChanges) return;
     guardUnsaved(async () => {
+      const seq = ++loadSeqRef.current;
       stopPlayback();
       setLoadingDoc(true);
       setErrorMessage(null);
       try {
         const project = await window.aozoraApi.loadLibraryBook(id);
+        if (seq !== loadSeqRef.current) return;
         clearAudioCache();
         setDocument(project.document);
         const rawBm =
@@ -1602,9 +1857,12 @@ export default function App() {
           params: { title: project.document.title },
         });
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorMessage(err instanceof Error ? err.message : { key: 'notice.loadFailed' });
       } finally {
-        setLoadingDoc(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingDoc(false);
+        }
       }
     });
   };
@@ -1731,10 +1989,13 @@ export default function App() {
       for (const item of items) {
         const existingIdx = bySurface.get(item.surface);
         if (existingIdx !== undefined) {
+          const existing = next[existingIdx];
           next[existingIdx] = {
-            ...next[existingIdx],
-            reading: item.reading,
-            romaji: item.romaji,
+            ...existing,
+            // 取り込み行に無い項目で既存の値を消さない（読み空＝ローマ字のみの
+            // 行で、登録済みの読みが空文字に上書きされてしまうのを防ぐ）
+            reading: item.reading ? item.reading : existing.reading,
+            ...(item.romaji ? { romaji: item.romaji } : {}),
           };
         } else {
           bySurface.set(item.surface, next.length);
@@ -1837,7 +2098,7 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {!displaySettings.sidebarCollapsed && (
+        {!compactMode && !displaySettings.sidebarCollapsed && (
           <Sidebar
             engineUrls={engineUrls}
             onEngineUrlChange={handleEngineUrlChange}
@@ -1913,6 +2174,11 @@ export default function App() {
           onStartContinuous={handleStartContinuous}
           onTogglePause={handleTogglePause}
           onStop={stopPlayback}
+          sleepTimerMode={sleepTimerMode}
+          sleepRemainingSec={sleepRemainingSec}
+          onSleepTimerChange={handleSleepTimerChange}
+          compactMode={compactMode}
+          onToggleCompactMode={() => setCompactMode((prev) => !prev)}
           onUpdateLineReading={handleUpdateLineReading}
           onUpdateLineTranslation={handleUpdateLineTranslation}
           onUpdateLineCharacter={handleUpdateLineCharacter}
@@ -1931,6 +2197,7 @@ export default function App() {
         open={browserModalOpen}
         onClose={() => setBrowserModalOpen(false)}
         onSelectUrl={handleLoadUrl}
+        loadingDoc={loadingDoc}
       />
 
       <HelpModal
@@ -1973,6 +2240,8 @@ export default function App() {
           dictionary={effectiveDictionary}
           translationLang={displaySettings.translationLang}
           displaySettings={displaySettings}
+          libraryBooks={libraryBooks}
+          globalDictionary={dictionary}
         />
       )}
     </div>
