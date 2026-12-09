@@ -374,6 +374,39 @@ function createWindow() {
       template.push({ label: m.copy, role: 'copy', enabled: params.editFlags.canCopy });
     }
 
+    // 本文の語を選んだときは、辞書サイトで意味・読みを調べられるようにする
+    // （改行や連続する空白は1つにまとめ、長すぎる選択は先頭だけを使う）
+    const searchText = params.selectionText.replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (!params.isEditable && searchText.length > 0) {
+      const q = encodeURIComponent(searchText);
+      const isJa = currentLocale === 'ja';
+      const openSearch = (url: string) => {
+        void shell.openExternal(url).catch(() => undefined);
+      };
+      template.push(
+        { type: 'separator' },
+        {
+          label: m.searchOn.replace('{site}', isJa ? 'コトバンク' : 'Kotobank'),
+          click: () => openSearch(`https://kotobank.jp/search?q=${q}`),
+        },
+        {
+          label: m.searchOn.replace('{site}', 'Weblio'),
+          click: () => openSearch(`https://www.weblio.jp/content/${q}`),
+        },
+        {
+          label: m.searchOn.replace('{site}', isJa ? '漢字ペディア' : 'Kanjipedia'),
+          click: () => openSearch(`https://www.kanjipedia.jp/search?k=${q}&kt=1&sk=leftHand`),
+        },
+        {
+          label: m.searchReadingGoogle,
+          click: () =>
+            openSearch(
+              `https://www.google.com/search?q=${encodeURIComponent(`${searchText} 読み`)}`,
+            ),
+        },
+      );
+    }
+
     if (template.length > 0 && mainWindow) {
       const menu = Menu.buildFromTemplate(template);
       menu.popup({ window: mainWindow });

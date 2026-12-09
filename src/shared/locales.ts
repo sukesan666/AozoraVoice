@@ -34,6 +34,8 @@ export interface MenuLocaleStrings {
   copy: string;
   paste: string;
   selectAll: string;
+  searchOn: string; // uses {site}
+  searchReadingGoogle: string;
   view: string;
   reload: string;
   devTools: string;
@@ -83,6 +85,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'コピー',
     paste: '貼り付け',
     selectAll: 'すべて選択',
+    searchOn: '{site}で検索',
+    searchReadingGoogle: 'Googleで読みを検索',
     view: '表示',
     reload: '再読み込み',
     devTools: '開発者ツール',
@@ -130,6 +134,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Copy',
     paste: 'Paste',
     selectAll: 'Select All',
+    searchOn: 'Search on {site}',
+    searchReadingGoogle: 'Search reading on Google',
     view: 'View',
     reload: 'Reload',
     devTools: 'Developer Tools',
@@ -177,6 +183,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: '复制',
     paste: '粘贴',
     selectAll: '全选',
+    searchOn: '在{site}中搜索',
+    searchReadingGoogle: '用 Google 搜索读音',
     view: '视图',
     reload: '重新加载',
     devTools: '开发者工具',
@@ -224,6 +232,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: '複製',
     paste: '貼上',
     selectAll: '全選',
+    searchOn: '在{site}中搜尋',
+    searchReadingGoogle: '用 Google 搜尋讀音',
     view: '檢視',
     reload: '重新載入',
     devTools: '開發者工具',
@@ -271,6 +281,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: '복사',
     paste: '붙여넣기',
     selectAll: '모두 선택',
+    searchOn: '{site}에서 검색',
+    searchReadingGoogle: 'Google에서 읽는 법 검색',
     view: '보기',
     reload: '새로 고침',
     devTools: '개발자 도구',
@@ -318,6 +330,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Copier',
     paste: 'Coller',
     selectAll: 'Tout sélectionner',
+    searchOn: 'Rechercher sur {site}',
+    searchReadingGoogle: 'Rechercher la lecture sur Google',
     view: 'Affichage',
     reload: 'Recharger',
     devTools: 'Outils de développement',
@@ -365,6 +379,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Copiar',
     paste: 'Pegar',
     selectAll: 'Seleccionar todo',
+    searchOn: 'Buscar en {site}',
+    searchReadingGoogle: 'Buscar la lectura en Google',
     view: 'Ver',
     reload: 'Recargar',
     devTools: 'Herramientas de desarrollo',
@@ -412,6 +428,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Kopieren',
     paste: 'Einfügen',
     selectAll: 'Alles auswählen',
+    searchOn: 'Auf {site} suchen',
+    searchReadingGoogle: 'Lesung bei Google suchen',
     view: 'Ansicht',
     reload: 'Neu laden',
     devTools: 'Entwicklertools',
@@ -459,6 +477,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Copia',
     paste: 'Incolla',
     selectAll: 'Seleziona tutto',
+    searchOn: 'Cerca su {site}',
+    searchReadingGoogle: 'Cerca la lettura su Google',
     view: 'Visualizza',
     reload: 'Ricarica',
     devTools: 'Strumenti per sviluppatori',
@@ -506,6 +526,8 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     copy: 'Copiar',
     paste: 'Colar',
     selectAll: 'Selecionar tudo',
+    searchOn: 'Pesquisar em {site}',
+    searchReadingGoogle: 'Pesquisar leitura no Google',
     view: 'Exibir',
     reload: 'Recarregar',
     devTools: 'Ferramentas do desenvolvedor',
