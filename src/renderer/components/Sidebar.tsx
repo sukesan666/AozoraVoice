@@ -109,6 +109,10 @@ interface SidebarProps {
   showSamples: boolean;
   speechSource: 'original' | 'translation';
   onMorphemeEngineChanged?: () => void;
+  /** 本文の右クリック「読み辞書に登録」で選ばれた語（読み辞書の入力欄に入れる） */
+  dictPrefill?: { text: string; nonce: number } | null;
+  /** 入力欄に入れ終わったら呼ぶ（左パネルを開き直したときに同じ語が入り直さないようにする） */
+  onDictPrefillConsumed?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -160,6 +164,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   showSamples,
   speechSource,
   onMorphemeEngineChanged,
+  dictPrefill,
+  onDictPrefillConsumed,
 }) => {
   const { locale, t } = useI18n();
   const showRomaji = locale !== 'ja';
@@ -172,6 +178,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const dictFileInputRef = useRef<HTMLInputElement | null>(null);
   const [aivisHubInput, setAivisHubInput] = useState('');
   const [activeTab, setActiveTab] = useState<'source' | 'voice' | 'ai' | 'dict'>('source');
+  const dictReadingInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 右クリック「読み辞書に登録」: 辞書タブを開き、選んだ語を入れて読みの欄にカーソルを置く
+  useEffect(() => {
+    if (!dictPrefill) return;
+    setActiveTab('dict');
+    setDictSurface(dictPrefill.text);
+    setDictReading('');
+    setDictRomaji('');
+    onDictPrefillConsumed?.();
+    // 消費の通知で再実行されても取り消されないよう、後片付けでタイマーは止めない
+    window.setTimeout(() => dictReadingInputRef.current?.focus(), 50);
+  }, [dictPrefill?.nonce]);
 
   const effectiveDictScope: 'book' | 'global' =
     dictScope === 'book' && hasDocument ? 'book' : 'global';
@@ -905,6 +924,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
               </div>
               <input
+                ref={dictReadingInputRef}
                 type="text"
                 value={dictReading}
                 onChange={(e) => setDictReading(e.target.value)}

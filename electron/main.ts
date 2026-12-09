@@ -386,6 +386,16 @@ function createWindow() {
       template.push(
         { type: 'separator' },
         {
+          // 選んだ語を左パネルの読み辞書の入力欄に入れる（読みを入れて登録するだけにする）
+          label: m.addToDictionary,
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('app:addToDictionary', searchText.slice(0, 50));
+            }
+          },
+        },
+        { type: 'separator' },
+        {
           label: m.searchOn.replace('{site}', isJa ? 'コトバンク' : 'Kotobank'),
           click: () => openSearch(`https://kotobank.jp/search?q=${q}`),
         },
@@ -396,6 +406,26 @@ function createWindow() {
         {
           label: m.searchOn.replace('{site}', isJa ? '漢字ペディア' : 'Kanjipedia'),
           click: () => openSearch(`https://www.kanjipedia.jp/search?k=${q}&kt=1&sk=leftHand`),
+        },
+        {
+          // 漢字辞典オンラインは検索結果を直接開くアドレスがないため、Google でこのサイト内を検索する
+          label: m.searchOn.replace('{site}', isJa ? '漢字辞典オンライン' : 'Kanji Jiten Online'),
+          click: () =>
+            openSearch(
+              `https://www.google.com/search?q=${encodeURIComponent(`${searchText} site:kanji.jitenon.jp`)}`,
+            ),
+        },
+        {
+          label: m.searchOn.replace('{site}', 'Wikipedia'),
+          click: () => openSearch(`https://ja.wikipedia.org/w/index.php?search=${q}`),
+        },
+        {
+          label: m.searchOn.replace('{site}', isJa ? 'OJAD（アクセント）' : 'OJAD (accent)'),
+          click: () => openSearch(`https://www.gavo.t.u-tokyo.ac.jp/ojad/search/index/word:${q}`),
+        },
+        {
+          label: m.searchOn.replace('{site}', 'Jisho.org'),
+          click: () => openSearch(`https://jisho.org/search/${q}`),
         },
         {
           label: m.searchReadingGoogle,

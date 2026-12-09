@@ -131,6 +131,15 @@ const api: AozoraApi = {
     };
   },
   setMediaKeysActive: (active: boolean) => ipcRenderer.send('app:setMediaKeysActive', active),
+  onAddToDictionaryRequest: (listener) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, text: unknown) => {
+      if (typeof text === 'string' && text.trim()) listener(text);
+    };
+    ipcRenderer.on('app:addToDictionary', handler);
+    return () => {
+      ipcRenderer.removeListener('app:addToDictionary', handler);
+    };
+  },
   onMediaKey: (listener) => {
     const handler = (_ipcEvent: Electron.IpcRendererEvent, action: import('../src/shared/types').MediaKeyAction) => {
       listener(action);

@@ -36,6 +36,7 @@ export interface MenuLocaleStrings {
   selectAll: string;
   searchOn: string; // uses {site}
   searchReadingGoogle: string;
+  addToDictionary: string;
   view: string;
   reload: string;
   devTools: string;
@@ -87,6 +88,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'すべて選択',
     searchOn: '{site}で検索',
     searchReadingGoogle: 'Googleで読みを検索',
+    addToDictionary: '読み辞書に登録',
     view: '表示',
     reload: '再読み込み',
     devTools: '開発者ツール',
@@ -136,6 +138,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Select All',
     searchOn: 'Search on {site}',
     searchReadingGoogle: 'Search reading on Google',
+    addToDictionary: 'Add to reading dictionary',
     view: 'View',
     reload: 'Reload',
     devTools: 'Developer Tools',
@@ -185,6 +188,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: '全选',
     searchOn: '在{site}中搜索',
     searchReadingGoogle: '用 Google 搜索读音',
+    addToDictionary: '添加到读音词典',
     view: '视图',
     reload: '重新加载',
     devTools: '开发者工具',
@@ -234,6 +238,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: '全選',
     searchOn: '在{site}中搜尋',
     searchReadingGoogle: '用 Google 搜尋讀音',
+    addToDictionary: '加入讀音詞典',
     view: '檢視',
     reload: '重新載入',
     devTools: '開發者工具',
@@ -283,6 +288,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: '모두 선택',
     searchOn: '{site}에서 검색',
     searchReadingGoogle: 'Google에서 읽는 법 검색',
+    addToDictionary: '읽기 사전에 등록',
     view: '보기',
     reload: '새로 고침',
     devTools: '개발자 도구',
@@ -332,6 +338,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Tout sélectionner',
     searchOn: 'Rechercher sur {site}',
     searchReadingGoogle: 'Rechercher la lecture sur Google',
+    addToDictionary: 'Ajouter au dictionnaire de lecture',
     view: 'Affichage',
     reload: 'Recharger',
     devTools: 'Outils de développement',
@@ -381,6 +388,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Seleccionar todo',
     searchOn: 'Buscar en {site}',
     searchReadingGoogle: 'Buscar la lectura en Google',
+    addToDictionary: 'Añadir al diccionario de lecturas',
     view: 'Ver',
     reload: 'Recargar',
     devTools: 'Herramientas de desarrollo',
@@ -430,6 +438,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Alles auswählen',
     searchOn: 'Auf {site} suchen',
     searchReadingGoogle: 'Lesung bei Google suchen',
+    addToDictionary: 'Zum Lesewörterbuch hinzufügen',
     view: 'Ansicht',
     reload: 'Neu laden',
     devTools: 'Entwicklertools',
@@ -479,6 +488,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Seleziona tutto',
     searchOn: 'Cerca su {site}',
     searchReadingGoogle: 'Cerca la lettura su Google',
+    addToDictionary: 'Aggiungi al dizionario delle letture',
     view: 'Visualizza',
     reload: 'Ricarica',
     devTools: 'Strumenti per sviluppatori',
@@ -528,6 +538,7 @@ export const MENU_MESSAGES: Record<UiLocale, MenuLocaleStrings> = {
     selectAll: 'Selecionar tudo',
     searchOn: 'Pesquisar em {site}',
     searchReadingGoogle: 'Pesquisar leitura no Google',
+    addToDictionary: 'Adicionar ao dicionário de leituras',
     view: 'Exibir',
     reload: 'Recarregar',
     devTools: 'Ferramentas do desenvolvedor',

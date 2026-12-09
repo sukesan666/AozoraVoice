@@ -462,6 +462,31 @@ export default function App() {
   // ミニプレイヤー（コンパクト表示）
   const [compactMode, setCompactMode] = useState(false);
 
+  // 右クリック「読み辞書に登録」で選んだ語（nonce は同じ語を続けて選んだときも反応させるため）
+  const [dictPrefill, setDictPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const dictPrefillNonceRef = useRef(0);
+  useEffect(() => {
+    const off = window.aozoraApi?.onAddToDictionaryRequest?.((text) => {
+      // 辞書の入力欄が見えるよう、ミニプレイヤーや折りたたんだ左パネルを元に戻す
+      setCompactMode(false);
+      setDisplaySettings((prev) => {
+        if (!prev.sidebarCollapsed) return prev;
+        const next = { ...prev, sidebarCollapsed: false };
+        try {
+          localStorage.setItem(DISPLAY_SETTINGS_KEY, JSON.stringify(next));
+        } catch {
+          // 無視
+        }
+        return next;
+      });
+      dictPrefillNonceRef.current += 1;
+      setDictPrefill({ text, nonce: dictPrefillNonceRef.current });
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
   // スリープタイマー（'off' / 'chapter' / 分数）と残り秒数表示
   const [sleepTimerMode, setSleepTimerModeState] = useState<SleepTimerMode>('off');
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
@@ -2100,6 +2125,8 @@ export default function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {!compactMode && !displaySettings.sidebarCollapsed && (
           <Sidebar
+            dictPrefill={dictPrefill}
+            onDictPrefillConsumed={() => setDictPrefill(null)}
             engineUrls={engineUrls}
             onEngineUrlChange={handleEngineUrlChange}
             engineStatus={engineStatus}
