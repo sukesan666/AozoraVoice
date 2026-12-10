@@ -9,8 +9,9 @@ interface HelpModalProps {
 }
 
 export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose, onOpenExternalUrl }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   if (!open) return null;
+  const isJa = locale === 'ja';
 
   return (
     <div data-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
@@ -82,6 +83,60 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose, onOpenExter
             </div>
             <p className="leading-relaxed text-slate-400">{t('help.tipsShortcut')}</p>
             <p className="leading-relaxed text-slate-400">{t('help.tipsCredit')}</p>
+          </div>
+
+          {/* 学習辞書のデータ出典（CC BY-SA の表示義務） */}
+          <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+              <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+              <span>{isJa ? '学習辞書のデータ出典' : 'Learner dictionary data'}</span>
+            </div>
+            <p className="leading-relaxed text-slate-400">
+              {isJa
+                ? '語の意味・アクセント・JLPT レベルの表示には、次のデータの一部を抜き出して加工したものを使っています。'
+                : 'Word meanings, pitch accents and JLPT levels use excerpts adapted from the following data.'}
+            </p>
+            <ul className="space-y-1 leading-relaxed text-slate-400">
+              <li>
+                {isJa ? '意味（英訳）: ' : 'Meanings: '}
+                <button
+                  type="button"
+                  onClick={() => onOpenExternalUrl('https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project')}
+                  className="text-indigo-300 underline-offset-2 hover:underline"
+                >
+                  JMdict
+                </button>{' '}
+                © Electronic Dictionary Research and Development Group (EDRDG)
+              </li>
+              <li>
+                {isJa ? 'アクセント: ' : 'Pitch accent: '}
+                <button
+                  type="button"
+                  onClick={() => onOpenExternalUrl('https://github.com/mifunetoshiro/kanjium')}
+                  className="text-indigo-300 underline-offset-2 hover:underline"
+                >
+                  kanjium
+                </button>
+              </li>
+              <li>
+                {isJa
+                  ? 'JLPT レベル: OpenJLPT（Jonathan Waller 氏のレベル別単語リストに基づく）'
+                  : "JLPT levels: OpenJLPT (based on Jonathan Waller's JLPT word lists)"}
+              </li>
+            </ul>
+            <p className="leading-relaxed text-slate-400">
+              {isJa ? 'いずれも ' : 'All are licensed under '}
+              <button
+                type="button"
+                onClick={() => onOpenExternalUrl('https://creativecommons.org/licenses/by-sa/4.0/deed.ja')}
+                className="text-indigo-300 underline-offset-2 hover:underline"
+              >
+                CC BY-SA 4.0
+              </button>
+              {isJa
+                ? ' で提供されています。このアプリに収録した辞書データも同じ条件で利用できます。'
+                : '. The dictionary data bundled with this app is available under the same license.'}
+            </p>
           </div>
         </div>
 
