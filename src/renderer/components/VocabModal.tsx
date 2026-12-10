@@ -1,18 +1,45 @@
 import React, { useState } from 'react';
 import { BookMarked, Download, Loader2, Trash2, Volume2, X } from 'lucide-react';
 import type { VocabEntry } from '@shared/types';
+import { lookupLearnerWord, pitchHeights, splitMorae } from '@shared/learnerDict';
 import { useI18n } from '../i18n';
 
 interface VocabModalProps {
   open: boolean;
   onClose: () => void;
   entries: VocabEntry[];
-  onUpdateEntry: (id: string, patch: Partial<Pick<VocabEntry, 'reading' | 'meaning'>>) => void;
+  onUpdateEntry: (id: string, patch: Partial<Pick<VocabEntry, 'reading' | 'meaning' | 'pitch' | 'jlpt'>>) => void;
   onRemoveEntry: (id: string) => void;
   onClearAll: () => void;
   onPlaySentence: (entry: VocabEntry) => Promise<void>;
   onExportAnki: (withAudio: boolean) => Promise<string | null>;
 }
+
+/** 読みの拍ごとに高低を示す小さなピッチアクセント図 */
+const PitchAccentView: React.FC<{ reading: string; pitch: number }> = ({ reading, pitch }) => {
+  const morae = splitMorae(reading);
+  const heights = pitchHeights(reading, pitch);
+  if (morae.length === 0) return null;
+  const step = 15;
+  const points = heights.map((h, i) => `${i * step + step / 2},${h ? 2 : 9}`).join(' ');
+  return (
+    <span className="inline-flex flex-col">
+      <svg width={morae.length * step} height={11} className="text-sky-300" aria-hidden="true">
+        <polyline points={points} fill="none" stroke="currentColor" strokeWidth="1.5" />
+        {heights.map((h, i) => (
+          <circle key={i} cx={i * step + step / 2} cy={h ? 2 : 9} r="1.7" fill="currentColor" />
+        ))}
+      </svg>
+      <span className="flex text-[10px] leading-tight text-slate-300">
+        {morae.map((m, i) => (
+          <span key={i} className="text-center" style={{ width: step }}>
+            {m}
+          </span>
+        ))}
+      </span>
+    </span>
+  );
+};
 
 /**
  * 学習者向けの単語帳。本文の右クリック「単語帳に追加」で集めた語を見直し、
@@ -28,7 +55,7 @@ export const VocabModal: React.FC<VocabModalProps> = ({
   onPlaySentence,
   onExportAnki,
 }) => {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const tl = (ja: string, en: string) => (locale === 'ja' ? ja : en);
   const [withAudio, setWithAudio] = useState(true);
   const [exporting, setExporting] = useState(false);
@@ -68,6 +95,26 @@ export const VocabModal: React.FC<VocabModalProps> = ({
     ) {
       onClearAll();
     }
+  };
+
+  // 読みを直し終えたら、意味がまだ空のときだけ学習者辞書で意味・アクセント・JLPT を補う
+  // （自分で書いた意味は上書きしない）
+  // アクセント・JLPT は読みに合わせて引き直す（読みを直したのに古い図が残らないように）
+  const handleReadingBlur = (entry: VocabEntry) => {
+    const info = lookupLearnerWord(entry.surface, entry.reading || undefined);
+    const patch: Partial<Pick<VocabEntry, 'meaning' | 'pitch' | 'jlpt'>> = {
+      pitch: info?.pitch ?? null,
+      jlpt: info?.jlpt ?? null,
+    };
+    if (info && !entry.meaning.trim()) patch.meaning = info.gloss;
+    if (
+      patch.pitch === (entry.pitch ?? null) &&
+      patch.jlpt === (entry.jlpt ?? null) &&
+      patch.meaning === undefined
+    ) {
+      return;
+    }
+    onUpdateEntry(entry.id, patch);
   };
 
   return (
@@ -122,6 +169,7 @@ export const VocabModal: React.FC<VocabModalProps> = ({
                     type="text"
                     value={entry.reading}
                     onChange={(e) => onUpdateEntry(entry.id, { reading: e.target.value })}
+                    onBlur={() => handleReadingBlur(entry)}
                     placeholder={tl('読み', 'Reading')}
                     className="w-40 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-indigo-200 focus:border-indigo-500 focus:outline-none"
                   />
@@ -149,6 +197,23 @@ export const VocabModal: React.FC<VocabModalProps> = ({
                     </button>
                   </div>
                 </div>
+                {(entry.jlpt != null || (entry.pitch != null && entry.reading)) && (
+                  <div className="flex flex-wrap items-end gap-2">
+                    {entry.jlpt != null && (
+                      <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                        {t('vocab.jlptLabel')} N{entry.jlpt}
+                      </span>
+                    )}
+                    {entry.pitch != null && entry.reading && (
+                      <span className="inline-flex items-end gap-1.5">
+                        <PitchAccentView reading={entry.reading} pitch={entry.pitch} />
+                        <span className="text-[10px] text-slate-500">
+                          {t('vocab.pitchLabel')} {entry.pitch}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                )}
                 <input
                   type="text"
                   value={entry.meaning}

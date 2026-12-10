@@ -45,6 +45,10 @@ export interface MorphemeToken {
   pos: string;
   hasKanji: boolean;
   isSymbol: boolean;
+  /** 辞書形（活用語の見出し形）。surface と同一の場合は付かない */
+  baseForm?: string;
+  /** 辞書形の読み（ひらがな）。UniDic 系エンジンなど、取得できる場合のみ付く */
+  baseReading?: string;
 }
 
 export interface DisplaySettings {
@@ -71,6 +75,8 @@ export interface DisplaySettings {
   furiganaLevel?: string;
   /** 本文の語にマウスを乗せたときに読みを表示する */
   showHoverReading?: boolean;
+  /** ホバー読みの吹き出しに学習者辞書の意味も表示する（未設定なら表示する） */
+  showHoverGloss?: boolean;
   displayToolbarCollapsed?: boolean;
 }
 
@@ -260,6 +266,10 @@ export interface VocabEntry {
   bookTitle: string;
   bookAuthor: string;
   addedAt: string;
+  /** 学習者辞書から引いたピッチアクセント型（0=平板, 1=頭高, n=その拍の直後で下降）。不明なら null/未設定 */
+  pitch?: number | null;
+  /** 学習者辞書から引いた JLPT レベル（1=N1 … 5=N5）。不明なら null/未設定 */
+  jlpt?: number | null;
 }
 
 export interface VocabAnkiExportRequest {
@@ -345,6 +355,8 @@ export interface AozoraWorksByAuthorQuery {
   author: string;
   onlyPublicDomain?: boolean;
   onlyModernKana?: boolean;
+  /** 語彙レベルの見出し（JLPT の N 番号）で絞り込む。未指定なら絞り込まない */
+  level?: number;
 }
 
 export interface AozoraBrowseWorksQuery {
@@ -354,11 +366,72 @@ export interface AozoraBrowseWorksQuery {
   onlyModernKana?: boolean;
   offset?: number;
   limit?: number;
+  /** 語彙レベルの見出し（JLPT の N 番号）で絞り込む。未指定なら絞り込まない */
+  level?: number;
 }
 
 export interface AozoraBrowseWorksResult {
   items: AozoraCatalogItem[];
   total: number;
+}
+
+export interface BulkDownloadProgress {
+  /** 取得フェーズ: まずミラーから取得し（mirror）、失敗した作品だけ本家から補完する（fallback） */
+  phase: 'mirror' | 'fallback';
+  /** 実行状態 */
+  status: 'downloading' | 'done' | 'cancelled' | 'error';
+  /** 処理済み件数（downloaded + fallbackDownloaded + skipped + failed） */
+  done: number;
+  /** ミラーからダウンロードした件数 */
+  downloaded: number;
+  /** 本家フォールバックでダウンロードした件数 */
+  fallbackDownloaded: number;
+  skipped: number;
+  failed: number;
+  /** 全対象件数（フェーズを通して不変） */
+  total: number;
+  currentTitle?: string;
+}
+
+export interface BulkDownloadSummary {
+  total: number;
+  /** ミラーからダウンロードした件数 */
+  downloaded: number;
+  /** 本家フォールバックでダウンロードした件数 */
+  fallbackDownloaded: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
+}
+
+export interface BulkCacheInfo {
+  /** キャッシュ済みの作品ID一覧 */
+  cachedWorkIds: string[];
+  totalBytes: number;
+  downloading: boolean;
+}
+
+export interface BulkCacheClearResult {
+  removedFiles: number;
+  freedBytes: number;
+}
+
+/** 作品ごとの語彙レベル判定結果（userData/work-levels.json に workId をキーに保存される） */
+export interface WorkLevelInfo {
+  /** 見出しレベル（JLPT の N 番号: 5=N5 が最もやさしい … 1=N1） */
+  headline: number;
+  /** レベル別シェア（index = JLPT番号 - 1。分母は JLPT タグ付き語数） */
+  shares: number[];
+  /** 辞書ヒットに対する JLPT タグ付きの割合（0-1） */
+  taggedShare: number;
+  /** 走査したトークン総数（記号を除く） */
+  tokenCount: number;
+  /** 判定に使った行数（トークンがあった行の数） */
+  sampledLines: number;
+  /** 判定日時（ISO文字列） */
+  computedAt: string;
+  /** sample = 先頭サンプルからの推定 / full = 全文解析による確定値 */
+  source: 'sample' | 'full';
 }
 
 // ============================================================
@@ -513,6 +586,13 @@ export type MorphemeEnginePreference =
   | 'ginza'
   | 'kuromoji';
 
+/**
+ * 形態素解析エンジンのユーザー設定。
+ * 'auto' は利用可能な中で最も精度の高いエンジンを自動選択（推奨）。
+ * エンジン名を指定するとそのエンジンを手動でピン留めする（従来の保存値はこちら）。
+ */
+export type MorphemeEngineSetting = MorphemeEnginePreference | 'auto';
+
 export interface MorphemeEngineStatusItem {
   id: MorphemeEnginePreference;
   available: boolean;
@@ -525,7 +605,7 @@ export interface MorphemeEngineStatusItem {
 }
 
 export interface MorphemeEnginesStatus {
-  preferredEngine: MorphemeEnginePreference;
+  preferredEngine: MorphemeEngineSetting;
   activeEngine: MorphemeEnginePreference;
   engines: Record<MorphemeEnginePreference, MorphemeEngineStatusItem>;
 }
@@ -546,7 +626,7 @@ export interface SudachiStatus {
   binaryPath?: string;
   dictionaryPath?: string;
   activeEngine: MorphemeEnginePreference;
-  preferredEngine?: MorphemeEnginePreference;
+  preferredEngine?: MorphemeEngineSetting;
 }
 
 export interface SudachiDownloadProgress {
@@ -567,6 +647,19 @@ export interface AozoraApi {
   browseAozoraAuthors: (query: AozoraBrowseAuthorsQuery) => Promise<AozoraAuthorSummary[]>;
   getAozoraWorksByAuthor: (query: AozoraWorksByAuthorQuery) => Promise<AozoraCatalogItem[]>;
   browseAozoraWorks: (query: AozoraBrowseWorksQuery) => Promise<AozoraBrowseWorksResult>;
+  startBulkDownload: () => Promise<BulkDownloadSummary>;
+  cancelBulkDownload: () => Promise<void>;
+  onBulkDownloadProgress: (listener: (progress: BulkDownloadProgress) => void) => () => void;
+  getBulkCacheInfo: () => Promise<BulkCacheInfo>;
+  clearBulkCache: () => Promise<BulkCacheClearResult>;
+  /** 保存済みの語彙レベル判定結果を全件返す */
+  getWorkLevels: () => Promise<Record<string, WorkLevelInfo>>;
+  /** 語彙レベル判定結果をマージ保存する */
+  saveWorkLevels: (entries: Record<string, WorkLevelInfo>) => Promise<void>;
+  /** 作品IDからカタログ項目を引く（カタログの並び順を維持） */
+  getCatalogItemsByIds: (ids: string[]) => Promise<AozoraCatalogItem[]>;
+  /** 作品の sourceUrl とカタログURLの完全一致で workId を引く（一致しなければ null） */
+  findCatalogWorkIdByUrl: (url: string) => Promise<string | null>;
   checkTtsEngine: (engine: TtsEngineId, baseUrl?: string) => Promise<TtsEngineStatus>;
   getTtsVoices: (engine: TtsEngineId, baseUrl?: string) => Promise<TtsVoiceOption[]>;
   synthesizeSpeech: (req: SynthesizeRequest) => Promise<SynthesizeResponse>;
@@ -618,7 +711,7 @@ export interface AozoraApi {
   listSystemFonts: () => Promise<string[]>;
   getSudachiStatus: () => Promise<SudachiStatus>;
   getMorphemeEnginesStatus: () => Promise<MorphemeEnginesStatus>;
-  setMorphemeEngine: (engine: MorphemeEnginePreference) => Promise<MorphemeEnginesStatus>;
+  setMorphemeEngine: (engine: MorphemeEngineSetting) => Promise<MorphemeEnginesStatus>;
   installMorphemeEngine: (engine: MorphemeEnginePreference) => Promise<MorphemeEnginesStatus>;
   cancelMorphemeInstall: () => Promise<void>;
   onMorphemeDownloadProgress: (cb: (progress: MorphemeDownloadProgress) => void) => () => void;

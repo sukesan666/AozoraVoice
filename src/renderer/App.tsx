@@ -24,6 +24,7 @@ import type {
   DictionaryEntry,
   DisplaySettings,
   LibraryBookSummary,
+  MorphemeToken,
   SaveAiSettingsRequest,
   SavedBookProject,
   PracticeMode,
@@ -45,6 +46,11 @@ import { VocabModal } from './components/VocabModal';
 import { useI18n, type MessageKey } from './i18n';
 import { hasSpeakableText } from '@shared/speakable';
 import { extractSentenceContaining } from '@shared/sentence';
+import {
+  lookupLearnerReading,
+  lookupLearnerWord,
+  lookupLearnerWordForToken,
+} from '@shared/learnerDict';
 
 type NoticePayload =
   | string
@@ -86,6 +92,13 @@ function loadVocab(): VocabEntry[] {
         bookTitle: str(item.bookTitle),
         bookAuthor: str(item.bookAuthor),
         addedAt: str(item.addedAt),
+        // 学習者辞書から付けたアクセント型・JLPT レベル（再起動後も残す）
+        ...(typeof item.pitch === 'number' && Number.isInteger(item.pitch) && item.pitch >= 0
+          ? { pitch: item.pitch }
+          : {}),
+        ...(typeof item.jlpt === 'number' && item.jlpt >= 1 && item.jlpt <= 5
+          ? { jlpt: item.jlpt }
+          : {}),
       }));
   } catch {
     return [];
@@ -545,8 +558,9 @@ export default function App() {
   }, []);
 
   // 右クリック「読み辞書に登録」で選んだ語（nonce は同じ語を続けて選んだときも反応させるため）
-  const [dictPrefill, setDictPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const [dictPrefill, setDictPrefill] = useState<{ text: string; reading?: string; nonce: number } | null>(null);
   const dictPrefillNonceRef = useRef(0);
+  const dictPrefillSeqRef = useRef(0);
   useEffect(() => {
     const off = window.aozoraApi?.onAddToDictionaryRequest?.((text) => {
       // 辞書の入力欄が見えるよう、ミニプレイヤーや折りたたんだ左パネルを元に戻す
@@ -561,8 +575,36 @@ export default function App() {
         }
         return next;
       });
-      dictPrefillNonceRef.current += 1;
-      setDictPrefill({ text, nonce: dictPrefillNonceRef.current });
+      const surface = text.trim();
+      const requestSeq = ++dictPrefillSeqRef.current;
+      void (async () => {
+        // 読みも一緒に渡す: 形態素解析 → 学習者辞書 の順に引く（単語帳追加と同じ引き方）
+        let reading = '';
+        if (surface) {
+          try {
+            const analyzed = await window.aozoraApi.analyzeMorphemesBatch([surface]);
+            const tokens = Object.prototype.hasOwnProperty.call(analyzed, surface)
+              ? analyzed[surface]
+              : undefined;
+            reading = tokens?.map((t) => t.hiragana || t.surface).join('') ?? '';
+          } catch {
+            // 読みは空のまま（辞書フォームで手で書ける）
+          }
+          if (!reading || reading === surface) {
+            reading = lookupLearnerReading(surface) ?? '';
+            if (reading === surface) reading = '';
+          }
+        }
+        // 連続で別の語を選んだ場合は、あとから選んだ語だけを反映する
+        // （先に選んだ語の解析が遅れて終わっても上書きしない）
+        if (requestSeq !== dictPrefillSeqRef.current) return;
+        dictPrefillNonceRef.current += 1;
+        setDictPrefill({
+          text,
+          ...(reading ? { reading } : {}),
+          nonce: dictPrefillNonceRef.current,
+        });
+      })();
     });
     return () => {
       off?.();
@@ -1637,13 +1679,14 @@ export default function App() {
       void (async () => {
         // 読み: 辞書に登録があればそれを、なければ単語分割の結果をつなげる
         let reading = dictionaryRef.current.find((d) => d.surface === surface)?.reading ?? '';
+        let analyzedTokens: MorphemeToken[] | undefined;
         if (!reading) {
           try {
             const analyzed = await window.aozoraApi.analyzeMorphemesBatch([surface]);
-            const tokens = Object.prototype.hasOwnProperty.call(analyzed, surface)
+            analyzedTokens = Object.prototype.hasOwnProperty.call(analyzed, surface)
               ? analyzed[surface]
               : undefined;
-            reading = tokens?.map((t) => t.hiragana || t.surface).join('') ?? '';
+            reading = analyzedTokens?.map((t) => t.hiragana || t.surface).join('') ?? '';
           } catch {
             // 読みは空のまま（単語帳で手で書ける）
           }
@@ -1652,17 +1695,27 @@ export default function App() {
         // 1文を切り出した場合は、読み上げ用テキストもその文にする（行全体の読みとは対応が取れないため）
         const fullText = line?.displayText ?? '';
         const sentence = extractSentenceContaining(fullText, surface);
+        // 学習者辞書にあれば、意味・ピッチアクセント・JLPT レベルも一緒に持たせる
+        // 出現形で外れたら、解析トークンの辞書形（走っ→走る）でも引き直す
+        let learnerInfo = lookupLearnerWord(surface, reading || undefined);
+        if (!learnerInfo && analyzedTokens) {
+          for (const t of analyzedTokens) {
+            learnerInfo = lookupLearnerWordForToken(t);
+            if (learnerInfo) break;
+          }
+        }
         const entry: VocabEntry = {
           id: `vocab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           surface,
           reading: reading === surface ? '' : reading,
-          meaning: '',
+          meaning: learnerInfo?.gloss ?? '',
           sentence,
           sentenceSpeech: line ? (sentence === fullText ? buildOriginalSpeechText(line) : sentence) : '',
           // 翻訳は行全体の訳なので、行をまるごと例文にしたときだけ付ける
           ...(sentence === fullText && line?.translations?.[translationLangRef.current]
             ? { translation: line.translations[translationLangRef.current] }
             : {}),
+          ...(learnerInfo ? { pitch: learnerInfo.pitch, jlpt: learnerInfo.jlpt } : {}),
           bookTitle: doc.title,
           bookAuthor: doc.author,
           addedAt: new Date().toISOString(),

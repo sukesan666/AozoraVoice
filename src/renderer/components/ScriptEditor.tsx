@@ -43,6 +43,8 @@ import {
   resolveTranslationCssFontFamily,
 } from '@shared/fonts';
 import { getLocalizedCharacterName } from '@shared/ttsEngineLocales';
+import { computeVocabLevel } from '@shared/vocabLevel';
+import { lookupLearnerWordForToken, trimGlossSenses } from '@shared/learnerDict';
 import {
   computeTextDifficulty,
   isFuriganaLevel,
@@ -62,6 +64,7 @@ import type {
   ScriptLine,
   SleepTimerMode,
   ThemeId,
+  WorkLevelInfo,
 } from '@shared/types';
 import { UI_LOCALES, useI18n, type UiLocale } from '../i18n';
 
@@ -199,6 +202,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   const morphemeMapRef = useRef<Record<string, MorphemeToken[]>>(morphemeMap);
   morphemeMapRef.current = morphemeMap;
   const [analyzingMorphemes, setAnalyzingMorphemes] = useState(false);
+  // 語彙レベル（全文・確定値）の保存用: 解析中フラグの立ち下がり検出と同一作品への重複保存防止
+  const prevAnalyzingRef = useRef(false);
+  const levelSavedKeyRef = useRef<string | null>(null);
   const [morphemeProgress, setMorphemeProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
@@ -300,6 +306,19 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     () => (document ? computeTextDifficulty(document.lines) : null),
     [document?.lines],
   );
+  // 語彙レベル: 形態素解析済みの行の語について、学習者辞書の JLPT レベル分布から
+  // 「そのレベルまで分かれば語彙の約9割をカバーできる」レベルを推定する（語彙ベースの目安。
+  // 解析が済んだ行だけが対象なので、読み進めるにつれて精度が上がる）
+  // 計算自体は全冊レベル判定バッチと共有の computeVocabLevel に委ねる
+  const vocabLevel = React.useMemo(() => {
+    if (!document) return null;
+    const tokenLists: MorphemeToken[][] = [];
+    for (const line of document.lines) {
+      const tokens = lookupTokens(morphemeMap, line.displayText);
+      if (tokens) tokenLists.push(tokens);
+    }
+    return computeVocabLevel(tokenLists);
+  }, [document?.lines, morphemeMap]);
   const activeFindLineIndex =
     findOpen && matchedLineIndices.length > 0 ? matchedLineIndices[findCursor] : null;
 
@@ -445,6 +464,47 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     displaySettings.showDisplayText,
     morphemeRevision,
   ]);
+
+  // 形態素解析が完了した作品は、語彙レベル（全文・確定値）を保存して全冊レベル判定の
+  // サンプル推定を上書きする。作品IDは sourceUrl とカタログURL（XHTML / テキストZIP）の
+  // 完全一致でのみ特定し、特定できなければ保存しない（タイトル等からの推測はしない）。
+  useEffect(() => {
+    const wasAnalyzing = prevAnalyzingRef.current;
+    prevAnalyzingRef.current = analyzingMorphemes;
+    if (!wasAnalyzing || analyzingMorphemes) return;
+    if (!document || document.sourceType !== 'aozora-url' || !document.sourceUrl) return;
+    if (!vocabLevel) return;
+    // 解析が途中で止まった場合（表示設定を切り替えた・一部の行の解析に失敗した など）は
+    // 全文の確定値ではないので保存しない。本文のある行がすべて解析済みのときだけ保存する
+    const map = morphemeMapRef.current;
+    const fullyAnalyzed = document.lines.every(
+      (l) => l.displayText.trim().length === 0 || Boolean(lookupTokens(map, l.displayText)),
+    );
+    if (!fullyAnalyzed) return;
+    const saveKey = `${document.id}:${morphemeRevision}`;
+    if (levelSavedKeyRef.current === saveKey) return;
+    levelSavedKeyRef.current = saveKey;
+    const info: WorkLevelInfo = {
+      headline: vocabLevel.headline,
+      shares: vocabLevel.shares,
+      taggedShare: vocabLevel.taggedShare,
+      tokenCount: vocabLevel.tokenCount,
+      sampledLines: vocabLevel.countedLines,
+      computedAt: new Date().toISOString(),
+      source: 'full',
+    };
+    const sourceUrl = document.sourceUrl;
+    void (async () => {
+      try {
+        const workId = await window.aozoraApi.findCatalogWorkIdByUrl(sourceUrl);
+        if (workId) {
+          await window.aozoraApi.saveWorkLevels({ [workId]: info });
+        }
+      } catch {
+        // レベルの保存に失敗しても閲覧・読み上げには影響させない
+      }
+    })();
+  }, [analyzingMorphemes, document, vocabLevel, morphemeRevision]);
 
   useEffect(() => {
     if (playingIndex !== null && lineRefs.current[playingIndex]) {
@@ -841,6 +901,37 @@ Distinct kanji: ${difficulty.uniqueKanji}`,
                     tl('とてもむずかしい', 'Very hard'),
                   ][difficulty.level - 1]
                 }
+              </span>
+            )}
+            {vocabLevel && (
+              <span className="flex items-center gap-1.5" title={t('editor.vocabLevelTitle')}>
+                <span className="font-medium text-slate-300">
+                  {t('editor.vocabLevel', { level: `N${vocabLevel.headline}` })}
+                </span>
+                <span className="flex h-1.5 w-16 overflow-hidden rounded-full bg-slate-800">
+                  {[5, 4, 3, 2, 1].map((lv) => (
+                    <span
+                      key={lv}
+                      style={{ width: `${vocabLevel.shares[lv - 1] * 100}%` }}
+                      className={
+                        lv === 5
+                          ? 'bg-emerald-400'
+                          : lv === 4
+                            ? 'bg-sky-400'
+                            : lv === 3
+                              ? 'bg-amber-400'
+                              : lv === 2
+                                ? 'bg-orange-400'
+                                : 'bg-rose-400'
+                      }
+                    />
+                  ))}
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  {t('editor.vocabTaggedShare', {
+                    percent: Math.round(vocabLevel.taggedShare * 100),
+                  })}
+                </span>
               </span>
             )}
             <span>{t('editor.totalLines', { count: document.lines.length })}</span>
@@ -1375,6 +1466,16 @@ Distinct kanji: ${difficulty.uniqueKanji}`,
               })
             }
           />
+          <TogglePill
+            label={t('editor.hoverGloss')}
+            active={displaySettings.showHoverGloss !== false}
+            onClick={() =>
+              onDisplaySettingsChange({
+                ...displaySettings,
+                showHoverGloss: displaySettings.showHoverGloss === false,
+              })
+            }
+          />
 
           {displaySettings.showTranslation && (
             <div className="ml-1 flex items-center gap-1">
@@ -1612,6 +1713,7 @@ Distinct kanji: ${difficulty.uniqueKanji}`,
                         furigana={useFurigana}
                         furiganaLevel={furiganaLevel}
                         hover={Boolean(displaySettings.showHoverReading)}
+                        hoverGloss={displaySettings.showHoverGloss !== false}
                       />
                     ) : (
                       line.displayText
@@ -1865,7 +1967,12 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
                 }`}
               >
                 {displaySettings.showHoverReading && effectiveTokens ? (
-                  <RubyTokens tokens={effectiveTokens} furigana={false} hover />
+                  <RubyTokens
+                    tokens={effectiveTokens}
+                    furigana={false}
+                    hover
+                    hoverGloss={displaySettings.showHoverGloss !== false}
+                  />
                 ) : (
                   line.displayText
                 )}
@@ -1930,6 +2037,7 @@ const ScriptLineCard = React.memo<ScriptLineCardProps>(
                       </p>
                     ) : (
                       <MorphemeReadingView
+                        hoverGloss={displaySettings.showHoverGloss !== false}
                         furiganaLevel={
                           isFuriganaLevel(displaySettings.furiganaLevel)
                             ? displaySettings.furiganaLevel
@@ -2054,7 +2162,8 @@ const MorphemeReadingView = React.memo<{
   fallbackText: string;
   fontSizePx: number;
   furiganaLevel?: FuriganaLevel;
-}>(({ mode, tokens, fallbackText, fontSizePx, furiganaLevel = 'all' }) => {
+  hoverGloss?: boolean;
+}>(({ mode, tokens, fallbackText, fontSizePx, furiganaLevel = 'all', hoverGloss = false }) => {
   const { t } = useI18n();
   if (!tokens) {
     return (
@@ -2087,7 +2196,7 @@ const MorphemeReadingView = React.memo<{
         className="aozora-ruby-line aozora-ruby-furigana text-slate-200"
         style={{ fontSize: `${fontSizePx}px` }}
       >
-        <RubyTokens tokens={tokens} furigana furiganaLevel={furiganaLevel} hover />
+        <RubyTokens tokens={tokens} furigana furiganaLevel={furiganaLevel} hover hoverGloss={hoverGloss} />
       </p>
     );
   }
@@ -2121,13 +2230,16 @@ function tokenHasReading(tok: MorphemeToken): boolean {
  * 形態素ごとに本文を描く。
  * - furigana: ふりがなをつける（furiganaLevel で難しい漢字だけに絞れる）
  * - hover: ふりがなをつけなかった語に、マウスを乗せると読みを出す
+ * - hoverGloss: ホバーの吹き出しに学習者辞書の意味（先頭2件まで）と
+ *   JLPT レベルも出す（辞書に無い語は読みだけ）
  */
 const RubyTokens = React.memo<{
   tokens: MorphemeToken[];
   furigana: boolean;
   furiganaLevel?: FuriganaLevel;
   hover: boolean;
-}>(({ tokens, furigana, furiganaLevel = 'all', hover }) => {
+  hoverGloss?: boolean;
+}>(({ tokens, furigana, furiganaLevel = 'all', hover, hoverGloss = false }) => {
   const { locale } = useI18n();
   return (
     <>
@@ -2146,8 +2258,16 @@ const RubyTokens = React.memo<{
         }
         if (hover) {
           const tip = locale === 'ja' || !tok.romaji ? tok.hiragana : `${tok.hiragana} · ${tok.romaji}`;
+          let gloss: string | undefined;
+          if (hoverGloss) {
+            const info = lookupLearnerWordForToken(tok);
+            if (info) {
+              const meaning = trimGlossSenses(info.gloss);
+              gloss = info.jlpt != null ? `N${info.jlpt} · ${meaning}` : meaning;
+            }
+          }
           return (
-            <span key={key} className="aozora-hover-word" data-reading={tip}>
+            <span key={key} className="aozora-hover-word" data-reading={tip} data-gloss={gloss}>
               {tok.surface}
             </span>
           );

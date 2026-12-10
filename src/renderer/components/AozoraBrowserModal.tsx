@@ -1,11 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronRight,
+  CircleCheck,
+  Download,
+  Gauge,
+  HardDrive,
   Library,
   Loader2,
   RefreshCw,
   Search,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -13,7 +18,13 @@ import type {
   AozoraAuthorSummary,
   AozoraCatalogItem,
   AozoraCatalogStatus,
+  BulkCacheInfo,
+  BulkDownloadProgress,
+  BulkDownloadSummary,
+  MorphemeToken,
+  WorkLevelInfo,
 } from '@shared/types';
+import { computeVocabLevel } from '@shared/vocabLevel';
 import { useI18n } from '../i18n';
 
 interface AozoraBrowserModalProps {
@@ -51,6 +62,9 @@ const KANA_ROMAJI: Record<string, string> = {
 };
 
 const PAGE_SIZE = 80;
+// レベル判定バッチ: 先頭から判定に使う行数と、形態素解析を投げる行数の単位
+const LEVEL_SAMPLE_LINES = 100;
+const LEVEL_ANALYZE_CHUNK = 50;
 
 export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   open,
@@ -79,6 +93,65 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
   const [loadingList, setLoadingList] = useState(false);
   const [loadingWorks, setLoadingWorks] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // 一括ダウンロード＆実体キャッシュ管理用
+  const [bulkInfo, setBulkInfo] = useState<BulkCacheInfo | null>(null);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<BulkDownloadProgress | null>(null);
+  const [bulkSummary, setBulkSummary] = useState<BulkDownloadSummary | null>(null);
+  const [showBulkNotice, setShowBulkNotice] = useState(false);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+
+  // 語彙レベル判定（全冊バッチ・絞り込み・チップ表示）用
+  const [workLevels, setWorkLevels] = useState<Record<string, WorkLevelInfo>>({});
+  const [levelFilter, setLevelFilter] = useState<number | null>(null);
+  const [levelRunning, setLevelRunning] = useState(false);
+  const [levelProgress, setLevelProgress] = useState<{
+    done: number;
+    total: number;
+    failed: number;
+    currentTitle?: string;
+  } | null>(null);
+  const [levelSummary, setLevelSummary] = useState<{
+    judged: number;
+    failed: number;
+    cancelled: boolean;
+  } | null>(null);
+  const levelCancelRef = useRef(false);
+
+  const cachedIds = useMemo(() => new Set(bulkInfo?.cachedWorkIds ?? []), [bulkInfo]);
+
+  const judgedCount = useMemo(() => Object.keys(workLevels).length, [workLevels]);
+  // キャッシュ済みだがまだレベル未判定の作品数（判定ボタンの活性判定に使う）
+  const unjudgedCachedCount = useMemo(() => {
+    if (!bulkInfo) return 0;
+    let n = 0;
+    for (const id of bulkInfo.cachedWorkIds) {
+      if (!workLevels[id]) n += 1;
+    }
+    return n;
+  }, [bulkInfo, workLevels]);
+
+  const refreshWorkLevels = useCallback(async () => {
+    try {
+      const levels = await window.aozoraApi.getWorkLevels();
+      setWorkLevels(levels);
+    } catch {
+      // レベル情報が取れなくてもカタログ機能自体は止めない
+    }
+  }, []);
+
+  const refreshBulkInfo = useCallback(async () => {
+    try {
+      const info = await window.aozoraApi.getBulkCacheInfo();
+      setBulkInfo(info);
+      // 開き直した時点の実際の状態に合わせる（閉じている間に終わっていたら「実行中」を解く）
+      setBulkRunning(info.downloading);
+    } catch {
+      // キャッシュ情報が取れなくてもカタログ機能自体は止めない
+    }
+  }, []);
 
   // 作家別モード用
   const [authors, setAuthors] = useState<AozoraAuthorSummary[]>([]);
@@ -139,6 +212,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
           author: authorName,
           onlyModernKana,
           onlyPublicDomain,
+          level: levelFilter ?? undefined,
         });
         if (seq !== authorWorksRequestSeqRef.current) return;
         setAuthorWorks(list);
@@ -149,7 +223,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
         if (seq === authorWorksRequestSeqRef.current) setLoadingWorks(false);
       }
     },
-    [onlyModernKana, onlyPublicDomain],
+    [onlyModernKana, onlyPublicDomain, levelFilter],
   );
 
   const fetchWorks = useCallback(
@@ -163,6 +237,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
           keyword: submittedKeyword || undefined,
           onlyModernKana,
           onlyPublicDomain,
+          level: levelFilter ?? undefined,
           offset,
           limit: PAGE_SIZE,
         });
@@ -177,7 +252,7 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
         if (seq === listRequestSeqRef.current) setLoadingList(false);
       }
     },
-    [submittedKeyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial],
+    [submittedKeyword, onlyModernKana, onlyPublicDomain, refreshStatus, selectedInitial, levelFilter],
   );
 
   useEffect(() => {
@@ -193,6 +268,33 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
     if (!open || mode !== 'authors' || !selectedAuthor) return;
     void fetchAuthorWorks(selectedAuthor);
   }, [open, mode, selectedAuthor, fetchAuthorWorks]);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshBulkInfo();
+    void refreshWorkLevels();
+    const off = window.aozoraApi.onBulkDownloadProgress((p) => {
+      if (p.status === 'downloading') {
+        setBulkRunning(true);
+        setBulkProgress(p);
+      } else {
+        setBulkRunning(false);
+        setBulkProgress(null);
+        if (p.status === 'done' || p.status === 'cancelled') {
+          setBulkSummary({
+            total: p.total,
+            downloaded: p.downloaded,
+            fallbackDownloaded: p.fallbackDownloaded,
+            skipped: p.skipped,
+            failed: p.failed,
+            cancelled: p.status === 'cancelled',
+          });
+        }
+        void refreshBulkInfo();
+      }
+    });
+    return off;
+  }, [open, refreshBulkInfo, refreshWorkLevels]);
 
   if (!open) return null;
 
@@ -211,6 +313,163 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
       setError(err instanceof Error ? err.message : 'カタログの更新に失敗しました。');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const formatCacheSize = (bytes: number): string => {
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+  };
+
+  // 注意モーダルで確認が取れてから初めて一括ダウンロードを開始する
+  const handleConfirmBulkDownload = () => {
+    setShowBulkNotice(false);
+    setBulkSummary(null);
+    setError(null);
+    setBulkRunning(true);
+    window.aozoraApi
+      .startBulkDownload()
+      .then((summary) => {
+        // 画面を閉じていて終了の通知を受け取れなかった場合も、結果をここで反映する
+        setBulkRunning(false);
+        setBulkProgress(null);
+        setBulkSummary(summary);
+        void refreshBulkInfo();
+      })
+      .catch((err) => {
+        setBulkRunning(false);
+        setError(err instanceof Error ? err.message : '一括ダウンロードに失敗しました。');
+      });
+  };
+
+  const handleCancelBulkDownload = () => {
+    void window.aozoraApi.cancelBulkDownload().catch(() => undefined);
+  };
+
+  const handleClearBulkCache = async () => {
+    setShowClearConfirm(false);
+    // 削除の最中はレベル判定・一括ダウンロードを開始させない（消えゆくキャッシュを
+    // 判定対象にしたり、削除中のフォルダへ書き込みに行ったりしないため）
+    setClearingCache(true);
+    try {
+      await window.aozoraApi.clearBulkCache();
+      setBulkSummary(null);
+      await refreshBulkInfo();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'キャッシュの削除に失敗しました。');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  // 全冊レベル判定: キャッシュ済み＆未判定の作品を逐次判定する。
+  // 作品は通常の読み込み経路（キャッシュ優先）で開き、先頭100行だけ形態素解析して
+  // 語彙レベルを推定する。結果は約20冊ごとにまとめて保存し、中止しても続きから再開できる。
+  const handleStartLevelJudge = async () => {
+    if (levelRunning || bulkRunning || clearingCache || bulkInfo?.downloading) return;
+    if (!bulkInfo) return;
+    const targetIds = bulkInfo.cachedWorkIds.filter((id) => !workLevels[id]);
+    if (targetIds.length === 0) return;
+
+    setLevelSummary(null);
+    setError(null);
+    levelCancelRef.current = false;
+    setLevelRunning(true);
+    let done = 0;
+    let failed = 0;
+    let judged = 0;
+    const pending: Record<string, WorkLevelInfo> = {};
+    const flushLevels = async () => {
+      const keys = Object.keys(pending);
+      if (keys.length === 0) return;
+      const batch: Record<string, WorkLevelInfo> = {};
+      for (const k of keys) {
+        batch[k] = pending[k];
+        delete pending[k];
+      }
+      try {
+        await window.aozoraApi.saveWorkLevels(batch);
+        setWorkLevels((prev) => {
+          const next = { ...prev };
+          for (const [k, v] of Object.entries(batch)) {
+            // 全文解析の確定値（full）をサンプル推定（sample）で格下げしない（保存側と同じ規則）
+            if (next[k]?.source === 'full' && v.source === 'sample') continue;
+            next[k] = v;
+          }
+          return next;
+        });
+      } catch {
+        // 保存に失敗した分は手元に戻し、次の flush で再試行する
+        Object.assign(pending, batch);
+      }
+    };
+
+    try {
+      const items = await window.aozoraApi.getCatalogItemsByIds(targetIds);
+      setLevelProgress({ done: 0, total: items.length, failed: 0 });
+      for (const item of items) {
+        if (levelCancelRef.current) break;
+        const url = item.xhtmlUrl || item.textZipUrl;
+        if (url) {
+          try {
+            const doc = await window.aozoraApi.loadFromUrl(url);
+            const sampled = doc.lines
+              .filter((l) => l.displayText.trim().length > 0)
+              .slice(0, LEVEL_SAMPLE_LINES);
+            const tokenLists: MorphemeToken[][] = [];
+            for (let i = 0; i < sampled.length; i += LEVEL_ANALYZE_CHUNK) {
+              if (levelCancelRef.current) break;
+              const chunk = sampled.slice(i, i + LEVEL_ANALYZE_CHUNK);
+              const analyzed = await window.aozoraApi.analyzeMorphemesBatch(
+                chunk.map((l) => l.displayText),
+              );
+              for (const line of chunk) {
+                const tokens = analyzed[line.displayText];
+                if (tokens) tokenLists.push(tokens);
+              }
+            }
+            if (!levelCancelRef.current) {
+              const result = computeVocabLevel(tokenLists);
+              if (result) {
+                pending[item.workId] = {
+                  headline: result.headline,
+                  shares: result.shares,
+                  taggedShare: result.taggedShare,
+                  tokenCount: result.tokenCount,
+                  sampledLines: result.countedLines,
+                  computedAt: new Date().toISOString(),
+                  source: 'sample',
+                };
+                judged += 1;
+                if (Object.keys(pending).length >= 20) await flushLevels();
+              }
+            }
+          } catch {
+            failed += 1;
+          }
+        }
+        done += 1;
+        setLevelProgress({ done, total: items.length, failed, currentTitle: item.title });
+        // 描画とキャンセル操作に機会を渡す
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'レベル判定の対象取得に失敗しました。');
+    } finally {
+      await flushLevels();
+      setLevelRunning(false);
+      setLevelProgress(null);
+      setLevelSummary({ judged, failed, cancelled: levelCancelRef.current });
+      // レベル絞り込み中は、判定結果が一覧へ反映されるよう取り直す
+      if (levelFilter != null) {
+        if (mode === 'authors' && selectedAuthor) {
+          void fetchAuthorWorks(selectedAuthor);
+        } else if (mode === 'works') {
+          void fetchWorks(0, false);
+        }
+      }
     }
   };
 
@@ -366,6 +625,36 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                 {t('catalog.publicDomainOnly')}
               </label>
             </div>
+          </div>
+
+          {/* 語彙レベル絞り込み（判定済みの作品だけが対象） */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-slate-400">{t('level.filterLabel')}</span>
+            <button
+              type="button"
+              onClick={() => setLevelFilter(null)}
+              className={`rounded px-2 py-1 text-xs font-medium transition ${
+                levelFilter === null
+                  ? 'bg-sky-600 text-white shadow-sm'
+                  : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white'
+              }`}
+            >
+              {t('level.filterAll')}
+            </button>
+            {[5, 4, 3, 2, 1].map((lv) => (
+              <button
+                key={lv}
+                type="button"
+                onClick={() => setLevelFilter(lv)}
+                className={`rounded px-2 py-1 text-xs font-medium transition ${
+                  levelFilter === lv
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white'
+                }`}
+              >
+                N{lv}
+              </button>
+            ))}
           </div>
 
           {/* 50音ボタン群 */}
@@ -534,8 +823,23 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                             )}
                           </div>
                           <div className="mt-2 flex items-center justify-between text-[11px]">
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                              {item.orthography}
+                            <span className="flex items-center gap-1.5">
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                {item.orthography}
+                              </span>
+                              {cachedIds.has(item.workId) && (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                  <CircleCheck className="h-3 w-3" />
+                                  {t('bulk.cachedBadge')}
+                                </span>
+                              )}
+                              {workLevels[item.workId] && (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                  {t('level.chip', {
+                                    level: `N${workLevels[item.workId].headline}`,
+                                  })}
+                                </span>
+                              )}
                             </span>
                             <span className="font-medium text-indigo-400 opacity-80 group-hover:opacity-100">
                               {t('browser.pickWork')}
@@ -595,8 +899,23 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
                             </div>
                           </div>
                           <div className="mt-2 flex items-center justify-between text-[11px]">
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                              {item.orthography}
+                            <span className="flex items-center gap-1.5">
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                {item.orthography}
+                              </span>
+                              {cachedIds.has(item.workId) && (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                  <CircleCheck className="h-3 w-3" />
+                                  {t('bulk.cachedBadge')}
+                                </span>
+                              )}
+                              {workLevels[item.workId] && (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                  {t('level.chip', {
+                                    level: `N${workLevels[item.workId].headline}`,
+                                  })}
+                                </span>
+                              )}
                             </span>
                             <span className="font-medium text-indigo-400">
                               {t('catalog.loadAction')}
@@ -627,7 +946,269 @@ export const AozoraBrowserModal: React.FC<AozoraBrowserModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* 一括ダウンロード＆実体キャッシュ管理フッター */}
+        <div className="space-y-2 border-t border-slate-800 bg-slate-950/60 px-5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              <HardDrive className="h-3.5 w-3.5 text-slate-500" />
+              <span>
+                {bulkInfo
+                  ? t('bulk.cacheInfo', {
+                      count: bulkInfo.cachedWorkIds.length.toLocaleString(),
+                      size: formatCacheSize(bulkInfo.totalBytes),
+                    })
+                  : '—'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowClearConfirm(true)}
+                disabled={
+                  bulkRunning ||
+                  levelRunning ||
+                  clearingCache ||
+                  !bulkInfo ||
+                  bulkInfo.cachedWorkIds.length === 0
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t('bulk.clearButton')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowBulkNotice(true)}
+                disabled={bulkRunning || levelRunning || clearingCache || !catalogStatus.loaded}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t('bulk.button')}
+              </button>
+            </div>
+          </div>
+
+          {/* 語彙レベル判定の行: 判定済み件数と全冊バッチの開始 */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] text-slate-400">
+              {t('level.judgedCount', { count: judgedCount.toLocaleString() })}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleStartLevelJudge()}
+              disabled={
+                levelRunning ||
+                bulkRunning ||
+                clearingCache ||
+                bulkInfo?.downloading ||
+                !bulkInfo ||
+                unjudgedCachedCount === 0
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              <Gauge className="h-3.5 w-3.5" />
+              {t('level.judgeButton')}
+            </button>
+          </div>
+
+          {bulkRunning && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
+                  {bulkProgress && (
+                    <span className="shrink-0 font-mono">
+                      {t('bulk.progress', {
+                        done: bulkProgress.done.toLocaleString(),
+                        total: bulkProgress.total.toLocaleString(),
+                      })}
+                    </span>
+                  )}
+                  {bulkProgress?.phase === 'fallback' && (
+                    <span className="shrink-0 text-sky-300">{t('bulk.phaseFallback')}</span>
+                  )}
+                  {bulkProgress?.currentTitle && (
+                    <span className="truncate text-slate-400">{bulkProgress.currentTitle}</span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCancelBulkDownload}
+                  className="shrink-0 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                >
+                  {t('bulk.cancelButton')}
+                </button>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded bg-slate-800">
+                <div
+                  className="h-full bg-indigo-500 transition-all duration-300"
+                  style={{
+                    width:
+                      bulkProgress && bulkProgress.total > 0
+                        ? `${Math.min(100, (bulkProgress.done / bulkProgress.total) * 100)}%`
+                        : '100%',
+                  }}
+                />
+              </div>
+              {bulkProgress && (
+                <div className="text-[11px] text-slate-500">
+                  {t('bulk.summary', {
+                    downloaded: bulkProgress.downloaded.toLocaleString(),
+                    skipped: bulkProgress.skipped.toLocaleString(),
+                    failed: bulkProgress.failed.toLocaleString(),
+                  })}
+                  {bulkProgress.fallbackDownloaded > 0 && (
+                    <span className="ml-2">
+                      {t('bulk.fallbackCount', {
+                        count: bulkProgress.fallbackDownloaded.toLocaleString(),
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!bulkRunning && bulkSummary && (
+            <div className="text-[11px] text-slate-400">
+              {t('bulk.summary', {
+                downloaded: bulkSummary.downloaded.toLocaleString(),
+                skipped: bulkSummary.skipped.toLocaleString(),
+                failed: bulkSummary.failed.toLocaleString(),
+              })}
+              {bulkSummary.fallbackDownloaded > 0 && (
+                <span className="ml-2">
+                  {t('bulk.fallbackCount', {
+                    count: bulkSummary.fallbackDownloaded.toLocaleString(),
+                  })}
+                </span>
+              )}
+              {bulkSummary.cancelled ? ` (${t('bulk.cancelledNote')})` : ''}
+            </div>
+          )}
+
+          {levelRunning && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                  {levelProgress && (
+                    <span className="shrink-0 font-mono">
+                      {t('level.progress', {
+                        done: levelProgress.done.toLocaleString(),
+                        total: levelProgress.total.toLocaleString(),
+                      })}
+                    </span>
+                  )}
+                  {levelProgress?.currentTitle && (
+                    <span className="truncate text-slate-400">{levelProgress.currentTitle}</span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    levelCancelRef.current = true;
+                  }}
+                  className="shrink-0 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                >
+                  {t('bulk.cancelButton')}
+                </button>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded bg-slate-800">
+                <div
+                  className="h-full bg-sky-500 transition-all duration-300"
+                  style={{
+                    width:
+                      levelProgress && levelProgress.total > 0
+                        ? `${Math.min(100, (levelProgress.done / levelProgress.total) * 100)}%`
+                        : '100%',
+                  }}
+                />
+              </div>
+              {levelProgress && levelProgress.failed > 0 && (
+                <div className="text-[11px] text-slate-500">
+                  {t('level.failedCount', { count: levelProgress.failed.toLocaleString() })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!levelRunning && levelSummary && (
+            <div className="text-[11px] text-slate-400">
+              {t('level.summary', {
+                judged: levelSummary.judged.toLocaleString(),
+                failed: levelSummary.failed.toLocaleString(),
+              })}
+              {levelSummary.cancelled ? ` (${t('level.cancelledNote')})` : ''}
+            </div>
+          )}
+        </div>
       </div>
+
+      {/* 一括ダウンロード前の著作権確認モーダル（開始のたびに必ず表示する） */}
+      {showBulkNotice && (
+        <div data-modal="true" className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-slate-100">{t('bulk.noticeTitle')}</h3>
+            <p className="mt-3 text-xs leading-relaxed text-slate-300">{t('bulk.noticeIntro')}</p>
+            <ul className="mt-3 list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-slate-300">
+              <li>{t('bulk.noticePoint1')}</li>
+              <li>{t('bulk.noticePoint2')}</li>
+              <li>{t('bulk.noticePoint3')}</li>
+              <li>{t('bulk.noticePoint4')}</li>
+            </ul>
+            <p className="mt-3 text-[11px] text-slate-500">{t('bulk.noticeSource')}</p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBulkNotice(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                {t('bulk.noticeCancel')}
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmBulkDownload}
+                className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                {t('bulk.noticeConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* キャッシュ全削除の確認モーダル */}
+      {showClearConfirm && (
+        <div data-modal="true" className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-slate-100">{t('bulk.clearConfirmTitle')}</h3>
+            <p className="mt-3 text-xs leading-relaxed text-slate-300">
+              {t('bulk.clearConfirmBody', {
+                count: (bulkInfo?.cachedWorkIds.length ?? 0).toLocaleString(),
+                size: formatCacheSize(bulkInfo?.totalBytes ?? 0),
+              })}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowClearConfirm(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                {t('bulk.noticeCancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleClearBulkCache()}
+                className="rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                {t('bulk.clearConfirmOk')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

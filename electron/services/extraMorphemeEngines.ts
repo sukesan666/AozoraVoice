@@ -35,6 +35,10 @@ export interface GenericRawToken {
   pos: string;
   reading: string;
   pronunciation?: string;
+  /** 辞書形（活用語の見出し形）。エンジンの出力に含まれる場合のみ */
+  baseForm?: string;
+  /** 辞書形の読み（カタカナ）。UniDic の語彙素読みなど、取得できる場合のみ */
+  baseReading?: string;
 }
 
 // ============================================================
@@ -84,6 +88,8 @@ export function parseMecabLikeOutput(output: string): GenericRawToken[] {
 
     let reading = '';
     let pronunciation = '';
+    let baseForm = '';
+    let baseReading = '';
 
     if (cols.length >= 10) {
       // UniDic (CWJ 3.1.1 / 2.1.2):
@@ -95,12 +101,16 @@ export function parseMecabLikeOutput(output: string): GenericRawToken[] {
       const lForm = cols[6] && cols[6] !== '*' ? cols[6] : '';
       reading = surfaceKana || pron || lForm;
       pronunciation = pron || surfaceKana || lForm;
+      // 語彙素（lemma）が辞書形で、語彙素読み（lForm）がその読み
+      baseForm = cols[7] && cols[7] !== '*' ? cols[7] : '';
+      baseReading = baseForm ? lForm : '';
     } else if (cols.length >= 8) {
-      // IPADic: 7:reading, 8:pronunciation
+      // IPADic: 6:原形（辞書形）, 7:reading, 8:pronunciation
       const r = cols[7] && cols[7] !== '*' ? cols[7] : '';
       const p = cols[8] && cols[8] !== '*' ? cols[8] : '';
       reading = r || p;
       pronunciation = p || r;
+      baseForm = cols[6] && cols[6] !== '*' ? cols[6] : '';
     }
 
     tokens.push({
@@ -108,6 +118,8 @@ export function parseMecabLikeOutput(output: string): GenericRawToken[] {
       pos,
       reading,
       pronunciation: pronunciation || undefined,
+      ...(baseForm ? { baseForm } : {}),
+      ...(baseReading ? { baseReading } : {}),
     });
   }
   return tokens;
@@ -126,12 +138,15 @@ export function parseJumanppOutput(output: string): GenericRawToken[] {
     if (parts.length < 4) continue;
     const surface = parts[0];
     const reading = parts[1] === '*' ? '' : parts[1];
+    // Juman++ の3列目は原形（辞書形）
+    const baseForm = parts[2] && parts[2] !== '*' ? parts[2] : '';
     const pos = parts[3] === '*' ? 'その他' : parts[3];
 
     tokens.push({
       surface,
       pos,
       reading,
+      ...(baseForm ? { baseForm } : {}),
     });
   }
   return tokens;
@@ -505,7 +520,7 @@ const GINZA_BRIDGE_SCRIPT = [
   '        r = t.morph.get("Reading")',
   '        reading = r[0] if r else ""',
   '        pos = t.tag_.split("-")[0] if t.tag_ else t.pos_',
-  '        out.append({"surface": t.text, "pos": pos, "reading": reading})',
+  '        out.append({"surface": t.text, "pos": pos, "reading": reading, "baseForm": t.lemma_})',
   '    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\\n")',
   '    sys.stdout.flush()',
 ].join('\n');

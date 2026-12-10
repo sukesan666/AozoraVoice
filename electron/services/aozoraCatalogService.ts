@@ -12,6 +12,7 @@ import type {
   AozoraSearchQuery,
   AozoraSearchResult,
   AozoraWorksByAuthorQuery,
+  WorkLevelInfo,
 } from '../../src/shared/types';
 
 export const AOZORA_CATALOG_ZIP_URL =
@@ -556,6 +557,7 @@ export function browseAuthorsItems(
 export function getWorksByAuthorItems(
   items: AozoraCatalogItem[],
   query: AozoraWorksByAuthorQuery,
+  levels?: Record<string, WorkLevelInfo>,
 ): AozoraCatalogItem[] {
   const onlyPublicDomain = query.onlyPublicDomain ?? true;
   const onlyModernKana = query.onlyModernKana ?? false;
@@ -564,6 +566,7 @@ export function getWorksByAuthorItems(
     .filter((item) => {
       if (onlyPublicDomain && item.copyrighted) return false;
       if (onlyModernKana && !item.orthography.includes('新字新仮名')) return false;
+      if (query.level != null && levels?.[item.workId]?.headline !== query.level) return false;
       const primaryAuthor = item.author.split(' / ')[0].trim();
       return primaryAuthor === query.author || item.author === query.author;
     })
@@ -573,6 +576,7 @@ export function getWorksByAuthorItems(
 export function browseWorksItems(
   items: AozoraCatalogItem[],
   query: AozoraBrowseWorksQuery,
+  levels?: Record<string, WorkLevelInfo>,
 ): AozoraBrowseWorksResult {
   const onlyPublicDomain = query.onlyPublicDomain ?? true;
   const onlyModernKana = query.onlyModernKana ?? false;
@@ -584,6 +588,7 @@ export function browseWorksItems(
     .filter((item) => {
       if (onlyPublicDomain && item.copyrighted) return false;
       if (onlyModernKana && !item.orthography.includes('新字新仮名')) return false;
+      if (query.level != null && levels?.[item.workId]?.headline !== query.level) return false;
 
       const initial = getKanaInitial(item.titleReading || item.title);
       if (query.initial && query.initial !== 'すべて' && initial !== query.initial) {
@@ -614,6 +619,38 @@ async function ensureCatalogLoaded(cacheDir: string): Promise<AozoraCatalogItem[
   return memoryCatalog ?? [];
 }
 
+/** カタログ全件を返す（未読み込みならディスクキャッシュ→公式カタログ取得の順で読み込む） */
+export async function loadCatalogItems(cacheDir: string): Promise<AozoraCatalogItem[]> {
+  return ensureCatalogLoaded(cacheDir);
+}
+
+/** 指定した作品IDのカタログ項目を返す（カタログの並び順を維持し、見つからないIDは除く） */
+export async function getCatalogItemsByIds(
+  cacheDir: string,
+  ids: string[],
+): Promise<AozoraCatalogItem[]> {
+  const items = await loadCatalogItems(cacheDir);
+  const wanted = new Set(ids);
+  return items.filter((item) => wanted.has(item.workId));
+}
+
+/**
+ * 作品の sourceUrl からカタログの workId を引く（XHTML / テキストZIP のURL完全一致のみ）。
+ * タイトル等からの推測はしない。ローカルにカタログキャッシュが無い場合は
+ * ネットワーク取得をせず null を返す。
+ */
+export async function findCatalogWorkIdByUrl(
+  cacheDir: string,
+  sourceUrl?: string,
+): Promise<string | null> {
+  const url = sourceUrl?.trim();
+  if (!url) return null;
+  const loaded = await tryLoadCacheFromDisk(cacheDir);
+  if (!loaded || !memoryCatalog) return null;
+  const hit = memoryCatalog.find((item) => item.xhtmlUrl === url || item.textZipUrl === url);
+  return hit?.workId ?? null;
+}
+
 export async function browseAozoraAuthors(
   cacheDir: string,
   query: AozoraBrowseAuthorsQuery,
@@ -625,17 +662,19 @@ export async function browseAozoraAuthors(
 export async function getAozoraWorksByAuthor(
   cacheDir: string,
   query: AozoraWorksByAuthorQuery,
+  levels?: Record<string, WorkLevelInfo>,
 ): Promise<AozoraCatalogItem[]> {
   const items = await ensureCatalogLoaded(cacheDir);
-  return getWorksByAuthorItems(items, query);
+  return getWorksByAuthorItems(items, query, levels);
 }
 
 export async function browseAozoraWorks(
   cacheDir: string,
   query: AozoraBrowseWorksQuery,
+  levels?: Record<string, WorkLevelInfo>,
 ): Promise<AozoraBrowseWorksResult> {
   const items = await ensureCatalogLoaded(cacheDir);
-  return browseWorksItems(items, query);
+  return browseWorksItems(items, query, levels);
 }
 
 /**

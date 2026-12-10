@@ -6,6 +6,35 @@ import iconv from 'iconv-lite';
 import { parseAozoraPlainText, parseAozoraXhtml } from '../../src/shared/aozoraParser';
 import type { AozoraDocument } from '../../src/shared/types';
 import { parseEpubBuffer } from './epubLoader';
+import { aozoraUrlToRelativePath } from './bulkDownloadService';
+
+// ============================================================
+// 一括ダウンロードのキャッシュ（bulkDownloadService が userData/aozora-cache に保存）
+// ============================================================
+
+let bulkCacheDir: string | null = null;
+
+/** 一括ダウンロードのキャッシュフォルダを設定する（main が起動時に呼ぶ） */
+export function setBulkCacheDir(dir: string | null): void {
+  bulkCacheDir = dir;
+}
+
+/**
+ * www.aozora.gr.jp のファイルが一括ダウンロードのキャッシュにあれば、その内容を返す。
+ * キャッシュが無い・対象外URLの場合は null（従来通りネットワークから取得する）。
+ * 単品で開いた作品をキャッシュへ書き込むことはしない（読み取り専用）。
+ */
+async function readBulkCachedFile(url: string): Promise<Buffer | null> {
+  if (!bulkCacheDir) return null;
+  const rel = aozoraUrlToRelativePath(url);
+  if (!rel) return null;
+  try {
+    return await fs.readFile(path.join(bulkCacheDir, ...rel.split('/')));
+  } catch {
+    return null;
+  }
+}
+
 
 /**
  * 厳密デコードを試し、バイト列として正しいエンコーディングならその文字列を返す。
@@ -68,6 +97,10 @@ const FETCH_TIMEOUT_MS = 60_000;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 
 async function fetchBuffer(url: string): Promise<Buffer> {
+  // 一括ダウンロード済みのファイルはネットワークの代わりにキャッシュから読む
+  const cached = await readBulkCachedFile(url);
+  // 0バイトのキャッシュは未取得として扱い、ネットワーク取得へ進む
+  if (cached && cached.length > 0) return cached;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {

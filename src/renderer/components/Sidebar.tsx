@@ -36,6 +36,8 @@ import {
   getLocalizedVoiceLabel,
 } from '@shared/ttsEngineLocales';
 import { getEnginePreset, TTS_ENGINE_PRESETS, type TtsEngineId } from '@shared/ttsEngines';
+import { lookupLearnerReading } from '@shared/learnerDict';
+import { kanaToHepburnRomajiSimple } from '@shared/morphemeDictionary';
 import type {
   AiSettingsPublic,
   AiTaskProgressEvent,
@@ -44,6 +46,7 @@ import type {
   LibraryBookSummary,
   MorphemeDownloadProgress,
   MorphemeEnginePreference,
+  MorphemeEngineSetting,
   MorphemeEnginesStatus,
   SaveAiSettingsRequest,
   SuggestedReadingEntry,
@@ -110,7 +113,7 @@ interface SidebarProps {
   speechSource: 'original' | 'translation';
   onMorphemeEngineChanged?: () => void;
   /** 本文の右クリック「読み辞書に登録」で選ばれた語（読み辞書の入力欄に入れる） */
-  dictPrefill?: { text: string; nonce: number } | null;
+  dictPrefill?: { text: string; reading?: string; nonce: number } | null;
   /** 入力欄に入れ終わったら呼ぶ（左パネルを開き直したときに同じ語が入り直さないようにする） */
   onDictPrefillConsumed?: () => void;
 }
@@ -179,17 +182,70 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [aivisHubInput, setAivisHubInput] = useState('');
   const [activeTab, setActiveTab] = useState<'source' | 'voice' | 'ai' | 'dict'>('source');
   const dictReadingInputRef = useRef<HTMLInputElement | null>(null);
+  // ローマ字欄を手で触ったかどうか（触っている間は読みからの自動導出で上書きしない）
+  const dictRomajiTouchedRef = useRef(false);
+  // 非同期の読み自動補完が「まだ読みが空か／表記が変わっていないか」を判定するためのミラー
+  const dictReadingRef = useRef('');
+  const dictSurfaceRef = useRef('');
+  useEffect(() => {
+    dictReadingRef.current = dictReading;
+  }, [dictReading]);
+  useEffect(() => {
+    dictSurfaceRef.current = dictSurface;
+  }, [dictSurface]);
 
-  // 右クリック「読み辞書に登録」: 辞書タブを開き、選んだ語を入れて読みの欄にカーソルを置く
+  // 読みの変更はここを通す: ローマ字を手で触っていなければ、読みから自動で追随させる
+  const updateDictReading = (reading: string) => {
+    setDictReading(reading);
+    if (!dictRomajiTouchedRef.current) {
+      setDictRomaji(kanaToHepburnRomajiSimple(reading));
+    }
+  };
+
+  // 表記のフォーカスが外れたら読みを自動補完する（読みが空のときだけ。手入力は上書きしない）
+  // 学習者辞書 → 形態素解析 の順に引く
+  const handleDictSurfaceBlur = () => {
+    const surface = dictSurface.trim();
+    if (!surface || dictReadingRef.current.trim()) return;
+    const fromLearner = lookupLearnerReading(surface);
+    if (fromLearner && fromLearner !== surface) {
+      updateDictReading(fromLearner);
+      return;
+    }
+    const analyze = window.aozoraApi?.analyzeMorphemesBatch;
+    if (!analyze) return;
+    void (async () => {
+      try {
+        const analyzed = await analyze([surface]);
+        const tokens = Object.prototype.hasOwnProperty.call(analyzed, surface)
+          ? analyzed[surface]
+          : undefined;
+        const reading = tokens?.map((t) => t.hiragana || t.surface).join('') ?? '';
+        if (!reading || reading === surface) return;
+        // 待っている間に読みが入力されたり表記が変わったりしていたら何もしない
+        if (dictReadingRef.current.trim() || dictSurfaceRef.current.trim() !== surface) return;
+        updateDictReading(reading);
+      } catch {
+        // 補完できない場合は手入力のまま
+      }
+    })();
+  };
+
+  // 右クリック「読み辞書に登録」: 辞書タブを開き、選んだ語と（分かれば）読みを入れる
+  // 読みが入らなかったときだけ、読みの欄にカーソルを置く
   useEffect(() => {
     if (!dictPrefill) return;
     setActiveTab('dict');
     setDictSurface(dictPrefill.text);
-    setDictReading('');
-    setDictRomaji('');
+    dictRomajiTouchedRef.current = false;
+    const reading = dictPrefill.reading?.trim() ?? '';
+    setDictReading(reading);
+    setDictRomaji(reading ? kanaToHepburnRomajiSimple(reading) : '');
     onDictPrefillConsumed?.();
-    // 消費の通知で再実行されても取り消されないよう、後片付けでタイマーは止めない
-    window.setTimeout(() => dictReadingInputRef.current?.focus(), 50);
+    if (!reading) {
+      // 消費の通知で再実行されても取り消されないよう、後片付けでタイマーは止めない
+      window.setTimeout(() => dictReadingInputRef.current?.focus(), 50);
+    }
   }, [dictPrefill?.nonce]);
 
   const effectiveDictScope: 'book' | 'global' =
@@ -230,6 +286,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setDictSurface('');
     setDictReading('');
     setDictRomaji('');
+    dictRomajiTouchedRef.current = false;
   };
 
   const triggerDownloadText = (content: string, filename: string, mimeType: string) => {
@@ -911,7 +968,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <input
                   type="text"
                   value={dictSurface}
-                  onChange={(e) => setDictSurface(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next !== dictSurface && dictRomajiTouchedRef.current) {
+                      // 別の語に書き換えたらローマ字の手動入力は無効にして、読みから導出し直す
+                      dictRomajiTouchedRef.current = false;
+                      setDictRomaji(kanaToHepburnRomajiSimple(dictReading));
+                    }
+                    setDictSurface(next);
+                  }}
+                  onBlur={handleDictSurfaceBlur}
                   placeholder={t('dict.surfacePlaceholder')}
                   className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
@@ -930,18 +996,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 ref={dictReadingInputRef}
                 type="text"
                 value={dictReading}
-                onChange={(e) => setDictReading(e.target.value)}
+                onChange={(e) => updateDictReading(e.target.value)}
                 placeholder={t('dict.readingPlaceholder')}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
               <input
                 type="text"
                 value={dictRomaji}
-                onChange={(e) => setDictRomaji(e.target.value)}
+                onChange={(e) => {
+                  dictRomajiTouchedRef.current = true;
+                  setDictRomaji(e.target.value);
+                }}
                 placeholder={
                   locale === 'ja'
-                    ? 'ローマ字（任意・空欄なら読みから自動変換）'
-                    : 'Romaji (optional, auto from reading if blank)'
+                    ? 'ローマ字（読みから自動入力・手直し可）'
+                    : 'Romaji (auto-filled from reading, editable)'
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
@@ -1322,7 +1391,7 @@ const MORPHEME_ENGINE_ORDER: MorphemeEnginePreference[] = [
 ];
 
 const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngineChanged }) => {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const [status, setStatus] = useState<MorphemeEnginesStatus | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -1339,12 +1408,24 @@ const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngin
     };
   }, []);
 
-  const selectedEngine: MorphemeEnginePreference = status?.preferredEngine ?? 'sudachi';
+  // 設定値: 'auto'（自動・推奨）か、保存済みエンジン名（手動ピン）。未取得時は自動扱い
+  const setting: MorphemeEngineSetting = status?.preferredEngine ?? 'auto';
+  const isAuto = setting === 'auto';
   const activeEngine: MorphemeEnginePreference = status?.activeEngine ?? 'kuromoji';
-  const selectedItem = status?.engines?.[selectedEngine];
-  const selectedMeta = MORPHEME_ENGINE_META[selectedEngine];
+  // 手動モードでピン留めされているエンジン（自動→手動に切り替えた直後は使用中エンジンを引き継ぐ）
+  const pinnedEngine: MorphemeEnginePreference = isAuto ? activeEngine : setting;
+  // 説明・導入ボタンの対象エンジン。手動時はピン留め先、自動時は「導入済みか、
+  // 導入すれば最優先になる」順で最初に意味のあるエンジン（通常は Sudachi）
+  const displayEngine: MorphemeEnginePreference = isAuto
+    ? (MORPHEME_ENGINE_ORDER.find((id) => {
+        const item = status?.engines?.[id];
+        return item?.available || item?.canDownload;
+      }) ?? activeEngine)
+    : pinnedEngine;
+  const selectedItem = status?.engines?.[displayEngine];
+  const selectedMeta = MORPHEME_ENGINE_META[displayEngine];
 
-  const handleSelectEngine = async (engine: MorphemeEnginePreference) => {
+  const handleSelectEngine = async (engine: MorphemeEngineSetting) => {
     if (!window.aozoraApi?.setMorphemeEngine) return;
     setSwitching(true);
     setError(null);
@@ -1359,12 +1440,21 @@ const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngin
     }
   };
 
+  const handleSelectMode = (mode: 'auto' | 'manual') => {
+    if (mode === 'auto') {
+      if (!isAuto) void handleSelectEngine('auto');
+    } else if (isAuto) {
+      // 手動に切り替えたら、いま自動で使われているエンジンをそのままピン留めする
+      void handleSelectEngine(activeEngine);
+    }
+  };
+
   const handleInstall = async () => {
     if (!window.aozoraApi?.installMorphemeEngine) return;
     setDownloading(true);
     setError(null);
     try {
-      const next = await window.aozoraApi.installMorphemeEngine(selectedEngine);
+      const next = await window.aozoraApi.installMorphemeEngine(displayEngine);
       setStatus(next);
       onEngineChanged?.();
     } catch (err) {
@@ -1387,7 +1477,7 @@ const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngin
         </span>
         <span
           className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-            activeEngine === selectedEngine && selectedItem?.available
+            activeEngine === displayEngine && selectedItem?.available
               ? 'bg-emerald-500/20 text-emerald-300'
               : 'bg-amber-500/20 text-amber-300'
           }`}
@@ -1396,29 +1486,53 @@ const SudachiStatusCard: React.FC<{ onEngineChanged?: () => void }> = ({ onEngin
         </span>
       </div>
 
-      {/* 6エンジン切替ドロップダウン */}
+      {/* 自動 / 手動の切替 */}
       <select
-        value={selectedEngine}
+        value={isAuto ? 'auto' : 'manual'}
         disabled={switching || downloading}
-        onChange={(e) => void handleSelectEngine(e.target.value as MorphemeEnginePreference)}
+        onChange={(e) => handleSelectMode(e.target.value as 'auto' | 'manual')}
         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
       >
-        {MORPHEME_ENGINE_ORDER.map((id) => {
-          const item = status?.engines?.[id];
-          const meta = MORPHEME_ENGINE_META[id];
-          const readyMark = item?.available ? '✓ ' : '';
-          return (
-            <option key={id} value={id}>
-              {readyMark}
-              {isJa ? meta.labelJa : meta.labelEn}
-            </option>
-          );
-        })}
+        <option value="auto">{t('engine.modeAuto')}</option>
+        <option value="manual">{t('engine.modeManual')}</option>
       </select>
 
-      <p className="text-[11px] leading-relaxed text-slate-400">
-        {isJa ? selectedMeta.descJa : selectedMeta.descEn}
-      </p>
+      {isAuto ? (
+        <p className="text-[11px] leading-relaxed text-slate-400">{t('engine.autoDesc')}</p>
+      ) : (
+        <>
+          {/* 詳細設定: エンジンの手動指定（従来のエンジン一覧そのまま） */}
+          <div className="space-y-1">
+            <span className="text-[10px] font-semibold tracking-wide text-slate-500">
+              {t('engine.detailLabel')}
+            </span>
+            <select
+              value={pinnedEngine}
+              disabled={switching || downloading}
+              onChange={(e) =>
+                void handleSelectEngine(e.target.value as MorphemeEnginePreference)
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+            >
+              {MORPHEME_ENGINE_ORDER.map((id) => {
+                const item = status?.engines?.[id];
+                const meta = MORPHEME_ENGINE_META[id];
+                const readyMark = item?.available ? '✓ ' : '';
+                return (
+                  <option key={id} value={id}>
+                    {readyMark}
+                    {isJa ? meta.labelJa : meta.labelEn}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-slate-400">
+            {isJa ? selectedMeta.descJa : selectedMeta.descEn}
+          </p>
+        </>
+      )}
 
       {/* 未導入エンジンのアプリ内ダウンロード／インストール */}
       {selectedItem?.canDownload && (

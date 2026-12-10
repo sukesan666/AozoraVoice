@@ -212,3 +212,12 @@ html[data-theme='pink'] ::-webkit-scrollbar-thumb:hover {
   writing-mode: horizontal-tb;
   pointer-events: none;
 }
+
+/* 意味（学習者辞書）を持つ語は、読みの下に意味の行も出す */
+.aozora-hover-word[data-gloss]:hover::after {
+  content: attr(data-reading) "\A" attr(data-gloss);
+  white-space: pre-line;
+  width: max-content;
+  max-width: 260px;
+  text-align: left;
+}

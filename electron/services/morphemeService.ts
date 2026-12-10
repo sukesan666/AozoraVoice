@@ -1,20 +1,28 @@
 import path from 'node:path';
 import kuromoji, { type IpadicFeatures, type Tokenizer } from 'kuromoji';
-import type { MorphemeEnginePreference, MorphemeToken } from '../../src/shared/types';
+import type {
+  MorphemeEnginePreference,
+  MorphemeEngineSetting,
+  MorphemeToken,
+} from '../../src/shared/types';
 import {
   analyzeBatchWithExtraEngine,
+  getExtraMorphemeEngineStatuses,
   type GenericRawToken,
 } from './extraMorphemeEngines';
 import { applyNumericReadingsToTokens } from './japaneseNumberReading';
 import {
   analyzeBatchWithSudachi,
   analyzeWithSudachi,
+  getSudachiStatus,
   type SudachiRawToken,
 } from './sudachiService';
 
 let tokenizerPromise: Promise<Tokenizer<IpadicFeatures>> | null = null;
 const analysisCache = new Map<string, MorphemeToken[]>();
-let preferredMorphemeEngine: MorphemeEnginePreference = 'sudachi';
+// ユーザー設定（未保存時の既定は 'auto' = 自動選択）。
+// 保存済みのエンジン名があれば、メイン側が起動時に手動ピンとして流し込む。
+let morphemeEngineSetting: MorphemeEngineSetting = 'auto';
 // エンジン切り替えや辞書導入のたびに増える番号。
 // 切り替え前に始まった解析の結果を、切り替え後のキャッシュに混ぜないために使う。
 let cacheGeneration = 0;
@@ -25,16 +33,58 @@ function cacheSet(generation: number, text: string, tokens: MorphemeToken[]) {
   analysisCache.set(text, tokens);
 }
 
-export function getPreferredMorphemeEngine(): MorphemeEnginePreference {
-  return preferredMorphemeEngine;
+export function getMorphemeEngineSetting(): MorphemeEngineSetting {
+  return morphemeEngineSetting;
 }
 
-export function setPreferredMorphemeEngine(engine: MorphemeEnginePreference) {
-  if (preferredMorphemeEngine !== engine) {
-    preferredMorphemeEngine = engine;
+export function setMorphemeEngineSetting(setting: MorphemeEngineSetting) {
+  if (morphemeEngineSetting !== setting) {
+    morphemeEngineSetting = setting;
     analysisCache.clear();
     cacheGeneration++;
   }
+}
+
+/** 従来名の互換エイリアス（設定そのものを返す） */
+export function getPreferredMorphemeEngine(): MorphemeEngineSetting {
+  return morphemeEngineSetting;
+}
+
+export function setPreferredMorphemeEngine(engine: MorphemeEngineSetting) {
+  setMorphemeEngineSetting(engine);
+}
+
+/** 形態素解析エンジンの精度順（自動選択とフォールバックの並び） */
+export const MORPHEME_ENGINE_QUALITY_ORDER: MorphemeEnginePreference[] = [
+  'sudachi',
+  'vibrato',
+  'lindera',
+  'ginza',
+  'kuromoji',
+];
+
+/**
+ * 設定からエンジンの試行順を決める純関数。
+ * - 'auto': 利用可能なエンジンだけを精度順に並べる（kuromoji は常時利用可能として末尾に必ず入る）
+ * - 手動指定: 指定エンジンを先頭に置き、従来どおり kuromoji を最終フォールバックにする
+ */
+export function resolveMorphemeEngineOrder(
+  setting: MorphemeEngineSetting,
+  isAvailable: (engine: MorphemeEnginePreference) => boolean,
+): MorphemeEnginePreference[] {
+  if (setting === 'auto') {
+    const order = MORPHEME_ENGINE_QUALITY_ORDER.filter(
+      (engine) => engine === 'kuromoji' || isAvailable(engine),
+    );
+    return order.length > 0 ? order : ['kuromoji'];
+  }
+  return setting === 'kuromoji' ? ['kuromoji'] : [setting, 'kuromoji'];
+}
+
+function isMorphemeEngineAvailable(engine: MorphemeEnginePreference): boolean {
+  if (engine === 'kuromoji') return true;
+  if (engine === 'sudachi') return getSudachiStatus().available;
+  return getExtraMorphemeEngineStatuses()[engine].available;
 }
 
 export function clearMorphemeCache() {
@@ -224,6 +274,10 @@ export function sudachiTokensToMorphemes(rawTokens: SudachiRawToken[]): Morpheme
       pos: t.pos,
       hasKanji,
       isSymbol: false,
+      // 活用語は辞書形（走っ→走る）も持たせ、学習者辞書の見出し引きに使う
+      ...(t.dictionaryForm && t.dictionaryForm !== surface
+        ? { baseForm: t.dictionaryForm }
+        : {}),
     };
   });
 
@@ -273,6 +327,10 @@ function kuromojiTokensToMorphemes(rawTokens: IpadicFeatures[]): MorphemeToken[]
       pos: t.pos,
       hasKanji,
       isSymbol: false,
+      // kuromoji の basic_form が原形（'*' のときは無し）
+      ...(t.basic_form && t.basic_form !== '*' && t.basic_form !== surface
+        ? { baseForm: t.basic_form }
+        : {}),
     };
   });
 
@@ -325,37 +383,69 @@ export function genericTokensToMorphemes(rawTokens: GenericRawToken[]): Morpheme
       pos: t.pos,
       hasKanji,
       isSymbol: false,
+      // 辞書形と、その読み（UniDic の語彙素読みなど。エンジンが返す場合のみ）
+      ...(t.baseForm && t.baseForm !== surface
+        ? {
+            baseForm: t.baseForm,
+            ...(t.baseReading ? { baseReading: katakanaToHiragana(t.baseReading) } : {}),
+          }
+        : {}),
     };
   });
 
   return applyNumericReadingsToTokens(mapped, kanaToHepburnRomaji);
 }
 
+type ResidentEngineId = Exclude<MorphemeEnginePreference, 'kuromoji'>;
+
+/** 常駐エンジン1つで1文を解析する。未導入・失敗・空結果なら null。 */
+async function analyzeWithResidentEngine(
+  engine: ResidentEngineId,
+  text: string,
+): Promise<MorphemeToken[] | null> {
+  if (engine === 'sudachi') {
+    const raw = await analyzeWithSudachi(text);
+    return raw && raw.length > 0 ? sudachiTokensToMorphemes(raw) : null;
+  }
+  const batch = await analyzeBatchWithExtraEngine(engine, [text]);
+  const raw = batch?.[0];
+  return raw && raw.length > 0 ? genericTokensToMorphemes(raw) : null;
+}
+
+/**
+ * 常駐エンジン1つで複数行を一括解析する。
+ * バッチ自体が使えない（未導入・失敗・行数不一致）場合は null、
+ * 使えた場合は行ごとのトークン配列（空の行は空配列）を返す。
+ */
+async function analyzeBatchWithResidentEngine(
+  engine: ResidentEngineId,
+  texts: string[],
+): Promise<MorphemeToken[][] | null> {
+  if (engine === 'sudachi') {
+    const batch = await analyzeBatchWithSudachi(texts);
+    if (!batch || batch.length !== texts.length) return null;
+    return batch.map((raw) => (raw.length > 0 ? sudachiTokensToMorphemes(raw) : []));
+  }
+  const batch = await analyzeBatchWithExtraEngine(engine, texts);
+  if (!batch || batch.length !== texts.length) return null;
+  return batch.map((raw) => (raw.length > 0 ? genericTokensToMorphemes(raw) : []));
+}
+
 /**
  * 1文を形態素解析して、ふりがな・ヘボン式ローマ字付きのトークン配列に変換する
- * 選択中のエンジン（Sudachi / Vibrato / Lindera / Juman++ / GiNZA）を優先使用し、未導入時は kuromoji へ自動フォールバック
+ * 設定が「自動」なら利用可能な常駐エンジンを精度順に、手動指定ならそのエンジンを優先使用し、最後は kuromoji へ自動フォールバック
  */
 export async function analyzeMorphemes(text: string): Promise<MorphemeToken[]> {
   const cached = analysisCache.get(text);
   if (cached) return cached;
   const generation = cacheGeneration;
 
-  // 1. 常駐 Sudachi プロセス
-  if (preferredMorphemeEngine === 'sudachi') {
-    const sudachiRaw = await analyzeWithSudachi(text);
-    if (sudachiRaw && sudachiRaw.length > 0) {
-      const tokens = sudachiTokensToMorphemes(sudachiRaw);
-      cacheSet(generation, text, tokens);
-      return tokens;
-    }
-  } else if (
-    preferredMorphemeEngine === 'vibrato' ||
-    preferredMorphemeEngine === 'lindera' ||
-    preferredMorphemeEngine === 'ginza'
-  ) {
-    const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, [text]);
-    if (extraBatch && extraBatch[0] && extraBatch[0].length > 0) {
-      const tokens = genericTokensToMorphemes(extraBatch[0]);
+  // 1. 常駐エンジン（Sudachi / Vibrato / Lindera / GiNZA）を設定の試行順に試す
+  const order = resolveMorphemeEngineOrder(morphemeEngineSetting, isMorphemeEngineAvailable);
+  for (const engine of order) {
+    if (engine === 'kuromoji') break;
+    const tokens = await analyzeWithResidentEngine(engine, text);
+    if (tokens) {
       cacheSet(generation, text, tokens);
       return tokens;
     }
@@ -391,36 +481,21 @@ export async function analyzeMorphemesBatch(
   }
   const generation = cacheGeneration;
 
-  // 選択中の常駐エンジン（Sudachi / Vibrato / Lindera / Juman++ / GiNZA）で一括解析
-  if (preferredMorphemeEngine === 'sudachi') {
-    const sudachiBatch = await analyzeBatchWithSudachi(uncached);
-    if (sudachiBatch && sudachiBatch.length === uncached.length) {
-      for (let i = 0; i < uncached.length; i++) {
-        const text = uncached[i];
-        const raw = sudachiBatch[i] ?? [];
-        // 空の結果になった行は、あとで内蔵 kuromoji で補う
-        if (raw.length === 0) continue;
-        const tokens = sudachiTokensToMorphemes(raw);
-        cacheSet(generation, text, tokens);
-        result[text] = tokens;
-      }
-    }
-  } else if (
-    preferredMorphemeEngine === 'vibrato' ||
-    preferredMorphemeEngine === 'lindera' ||
-    preferredMorphemeEngine === 'ginza'
-  ) {
-    const extraBatch = await analyzeBatchWithExtraEngine(preferredMorphemeEngine, uncached);
-    if (extraBatch && extraBatch.length === uncached.length) {
-      for (let i = 0; i < uncached.length; i++) {
-        const text = uncached[i];
-        const raw = extraBatch[i] ?? [];
-        // 空の結果になった行は、あとで内蔵 kuromoji で補う
-        if (raw.length === 0) continue;
-        const tokens = genericTokensToMorphemes(raw);
-        cacheSet(generation, text, tokens);
-        result[text] = tokens;
-      }
+  // 設定の試行順に常駐エンジン（Sudachi / Vibrato / Lindera / GiNZA）で一括解析し、
+  // 解けなかった行だけを次のエンジンへ回す
+  const order = resolveMorphemeEngineOrder(morphemeEngineSetting, isMorphemeEngineAvailable);
+  for (const engine of order) {
+    if (engine === 'kuromoji') break;
+    const targets = uncached.filter((t) => !Object.prototype.hasOwnProperty.call(result, t));
+    if (targets.length === 0) break;
+    const batch = await analyzeBatchWithResidentEngine(engine, targets);
+    if (!batch) continue;
+    for (let i = 0; i < targets.length; i++) {
+      const tokens = batch[i] ?? [];
+      // 空の結果になった行は、あとで次のエンジン／内蔵 kuromoji で補う
+      if (tokens.length === 0) continue;
+      cacheSet(generation, targets[i], tokens);
+      result[targets[i]] = tokens;
     }
   }
 

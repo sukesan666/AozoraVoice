@@ -6,6 +6,7 @@ import type {
   AozoraBrowseWorksQuery,
   AozoraDocument,
   AozoraSearchQuery,
+  BulkDownloadProgress,
   AozoraWorksByAuthorQuery,
   ExportAudiobookRequest,
   ExportBookRequest,
@@ -15,6 +16,7 @@ import type {
   SynthesizeRequest,
   TranslateDocumentRequest,
   TtsEngineId,
+  WorkLevelInfo,
 } from '../src/shared/types';
 
 const api: AozoraApi = {
@@ -32,6 +34,25 @@ const api: AozoraApi = {
     ipcRenderer.invoke('aozora:worksByAuthor', query),
   browseAozoraWorks: (query: AozoraBrowseWorksQuery) =>
     ipcRenderer.invoke('aozora:browseWorks', query),
+  startBulkDownload: () => ipcRenderer.invoke('aozora:startBulkDownload'),
+  cancelBulkDownload: () => ipcRenderer.invoke('aozora:cancelBulkDownload'),
+  onBulkDownloadProgress: (listener: (progress: BulkDownloadProgress) => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, data: BulkDownloadProgress) => {
+      listener(data);
+    };
+    ipcRenderer.on('aozora:bulkProgress', handler);
+    return () => {
+      ipcRenderer.removeListener('aozora:bulkProgress', handler);
+    };
+  },
+  getBulkCacheInfo: () => ipcRenderer.invoke('aozora:bulkCacheInfo'),
+  clearBulkCache: () => ipcRenderer.invoke('aozora:clearBulkCache'),
+  getWorkLevels: () => ipcRenderer.invoke('aozora:workLevels'),
+  saveWorkLevels: (entries: Record<string, WorkLevelInfo>) =>
+    ipcRenderer.invoke('aozora:saveWorkLevels', entries),
+  getCatalogItemsByIds: (ids: string[]) =>
+    ipcRenderer.invoke('aozora:catalogItemsByIds', ids),
+  findCatalogWorkIdByUrl: (url: string) => ipcRenderer.invoke('aozora:findWorkIdByUrl', url),
   checkTtsEngine: (engine: TtsEngineId, baseUrl?: string) =>
     ipcRenderer.invoke('tts:check', engine, baseUrl),
   getTtsVoices: (engine: TtsEngineId, baseUrl?: string) =>

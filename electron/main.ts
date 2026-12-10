@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -25,8 +26,10 @@ import type {
   ExportBookRequest,
   MediaKeyAction,
   MorphemeEnginePreference,
+  MorphemeEngineSetting,
   SaveAiSettingsRequest,
   VocabAnkiExportRequest,
+  WorkLevelInfo,
   SavedBookProject,
   SynthesizeRequest,
   ThemeId,
@@ -43,12 +46,22 @@ import {
 import {
   browseAozoraAuthors,
   browseAozoraWorks,
+  findCatalogWorkIdByUrl,
   getAozoraWorksByAuthor,
+  getCatalogItemsByIds,
   getCatalogStatus,
+  loadCatalogItems,
   searchAozoraCatalog,
   syncAozoraCatalog,
 } from './services/aozoraCatalogService';
-import { loadAozoraFromUrl, loadLocalAozoraFile } from './services/aozoraLoader';
+import { loadAozoraFromUrl, loadLocalAozoraFile, setBulkCacheDir } from './services/aozoraLoader';
+import {
+  cancelBulkDownload,
+  clearBulkCache,
+  getBulkCacheInfo,
+  startBulkDownload,
+} from './services/bulkDownloadService';
+import { loadWorkLevels, saveWorkLevels } from './services/workLevelsStore';
 import { cancelCurrentExport, exportAudiobook } from './services/audiobookExporter';
 import { exportVocabForAnki } from './services/vocabExporter';
 import { clearAudioCache, getAudioCacheStats } from './services/audioCacheService';
@@ -71,8 +84,9 @@ import {
 import {
   analyzeMorphemesBatch,
   clearMorphemeCache,
-  getPreferredMorphemeEngine,
-  setPreferredMorphemeEngine,
+  getMorphemeEngineSetting,
+  resolveMorphemeEngineOrder,
+  setMorphemeEngineSetting,
 } from './services/morphemeService';
 import {
   cancelSudachiDownload,
@@ -130,7 +144,7 @@ interface SavedWindowBounds {
 interface UiPrefs {
   zoomPercent?: number;
   windowBounds?: SavedWindowBounds;
-  morphemeEngine?: MorphemeEnginePreference;
+  morphemeEngine?: MorphemeEngineSetting;
 }
 
 function getUiPrefsPath(): string {
@@ -222,6 +236,65 @@ function applyZoomPercent(nextPercent: number) {
  * 語句を辞書サイトで調べるメニュー項目（本文の右クリックと、辞書タブの検索ボタンで共用）。
  * searchText は改行・連続空白をまとめ、長さを制限してから渡す。
  */
+/**
+ * コトバンクの検索結果を直接開く。
+ * kotobank.jp/search?q=... をそのまま開くと、語句が検索ボックスに入っただけの
+ * 「検索ボタンを押してください」画面で止まる。同サイトの検索フォームは隠し
+ * フィールド st（サーバー発行トークン）を、公開 JS（search_form.js）内の定数
+ * キーで SHA-256 変換してから送信する仕組みなので、検索ページの HTML から
+ * トークンを取り、同じ変換をかけた URL を開くと結果が直接表示される。
+ * 実サイトで確認済み。トークンが取れない場合は変換なしの URL を開く。
+ */
+const KOTOBANK_FORM_TOKEN_KEY = 'f2355b741de44098aef69e4f3c6638d5';
+
+async function openKotobankSearch(searchUrl: string): Promise<void> {
+  try {
+    const res = await fetch(searchUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const st =
+        /name="st"[^>]*value="([^"]+)"/.exec(html)?.[1] ??
+        /value="([^"]+)"[^>]*name="st"/.exec(html)?.[1] ??
+        '';
+      const sep = st.indexOf('.');
+      if (sep > 0) {
+        const digest = createHash('sha256')
+          .update(`${KOTOBANK_FORM_TOKEN_KEY}.${st.slice(sep + 1)}`)
+          .digest('hex')
+          .slice(0, 32);
+        await shell.openExternal(`${searchUrl}&st=${st.slice(0, sep + 1)}${digest}`);
+        return;
+      }
+    }
+  } catch {
+    // トークン取得に失敗した場合は変換なしの URL を開く
+  }
+  await shell.openExternal(searchUrl).catch(() => undefined);
+}
+
+/**
+ * 漢字辞典オンライン（kanji.jitenon.jp）の検索結果 URL を組み立てる。
+ * 同サイトの検索フォームは入力を include/page_send.php へ POST し、応答された
+ * /cat/search?getdata=... へ遷移する。getdata は各文字のコードポイントを
+ * 16 進で表して '_' でつないだもの（空白・ASCII 文字は混在時は省かれ、
+ * ASCII のみの入力では全体が -...- で囲まれる）。実サイトの応答で確認済み。
+ */
+function buildJitenonSearchUrl(searchText: string): string {
+  const tokens: string[] = [];
+  for (const ch of searchText) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp < 0x80) continue;
+    tokens.push(cp.toString(16));
+  }
+  const getdata = tokens.length > 0 ? tokens.join('_') : `-${searchText.trim()}-`;
+  // ASCII のみの入力では元の文字列がそのまま入るため、& や + がクエリを壊さないようエンコードする
+  // （16進トークンと '_'・'-' はエンコードで変化しないので日本語の入力では従来と同一になる）
+  return `https://kanji.jitenon.jp/cat/search?getdata=${encodeURIComponent(getdata)}&search=contain&how=${encodeURIComponent('すべて')}`;
+}
+
 function buildDictionarySearchMenuItems(searchText: string): MenuItemConstructorOptions[] {
   const m = MENU_MESSAGES[currentLocale] ?? MENU_MESSAGES.ja;
   const q = encodeURIComponent(searchText);
@@ -232,7 +305,9 @@ function buildDictionarySearchMenuItems(searchText: string): MenuItemConstructor
   return [
     {
       label: m.searchOn.replace('{site}', isJa ? 'コトバンク' : 'Kotobank'),
-      click: () => openSearch(`https://kotobank.jp/search?q=${q}`),
+      click: () => {
+        void openKotobankSearch(`https://kotobank.jp/search?q=${q}`);
+      },
     },
     {
       label: m.searchOn.replace('{site}', 'Weblio'),
@@ -243,12 +318,9 @@ function buildDictionarySearchMenuItems(searchText: string): MenuItemConstructor
       click: () => openSearch(`https://www.kanjipedia.jp/search?k=${q}&kt=1&sk=leftHand`),
     },
     {
-      // 漢字辞典オンラインは検索結果を直接開くアドレスがないため、Google でこのサイト内を検索する
+      // 漢字辞典オンラインはサイト内検索の結果 URL を直接開く
       label: m.searchOn.replace('{site}', isJa ? '漢字辞典オンライン' : 'Kanji Jiten Online'),
-      click: () =>
-        openSearch(
-          `https://www.google.com/search?q=${encodeURIComponent(`${searchText} site:kanji.jitenon.jp`)}`,
-        ),
+      click: () => openSearch(buildJitenonSearchUrl(searchText)),
     },
     {
       label: m.searchOn.replace('{site}', 'Wikipedia'),
@@ -524,6 +596,9 @@ function registerIpcHandlers() {
   };
   const getUserData = () => app.getPath('userData');
   const getCatalogCacheDir = () => path.join(getUserData(), 'catalog');
+  const getBulkCacheDir = () => path.join(getUserData(), 'aozora-cache');
+  // 作品を開くとき、一括ダウンロード済みファイルはキャッシュから読むようローダーへ伝える
+  setBulkCacheDir(getBulkCacheDir());
 
   const getTtsAuth = async () => {
     const secrets = await getResolvedAiSecrets(getUserData());
@@ -573,11 +648,52 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('aozora:worksByAuthor', async (_event, query: AozoraWorksByAuthorQuery) => {
-    return getAozoraWorksByAuthor(getCatalogCacheDir(), query);
+    const levels = query.level != null ? await loadWorkLevels(getUserData()) : undefined;
+    return getAozoraWorksByAuthor(getCatalogCacheDir(), query, levels);
   });
 
   ipcMain.handle('aozora:browseWorks', async (_event, query: AozoraBrowseWorksQuery) => {
-    return browseAozoraWorks(getCatalogCacheDir(), query);
+    const levels = query.level != null ? await loadWorkLevels(getUserData()) : undefined;
+    return browseAozoraWorks(getCatalogCacheDir(), query, levels);
+  });
+
+  ipcMain.handle('aozora:startBulkDownload', async (event) => {
+    const items = await loadCatalogItems(getCatalogCacheDir());
+    return startBulkDownload(items, getBulkCacheDir(), {
+      onProgress: (progress) => sendProgress(event.sender, 'aozora:bulkProgress', progress),
+    });
+  });
+
+  ipcMain.handle('aozora:cancelBulkDownload', async () => {
+    cancelBulkDownload();
+  });
+
+  ipcMain.handle('aozora:bulkCacheInfo', async () => {
+    const items = await loadCatalogItems(getCatalogCacheDir());
+    return getBulkCacheInfo(getBulkCacheDir(), items);
+  });
+
+  ipcMain.handle('aozora:clearBulkCache', async () => {
+    return clearBulkCache(getBulkCacheDir());
+  });
+
+  ipcMain.handle('aozora:workLevels', async () => {
+    return loadWorkLevels(getUserData());
+  });
+
+  ipcMain.handle(
+    'aozora:saveWorkLevels',
+    async (_event, entries: Record<string, WorkLevelInfo>) => {
+      await saveWorkLevels(getUserData(), entries);
+    },
+  );
+
+  ipcMain.handle('aozora:catalogItemsByIds', async (_event, ids: string[]) => {
+    return getCatalogItemsByIds(getCatalogCacheDir(), ids);
+  });
+
+  ipcMain.handle('aozora:findWorkIdByUrl', async (_event, url: string) => {
+    return findCatalogWorkIdByUrl(getCatalogCacheDir(), url);
   });
 
   ipcMain.handle('tts:check', async (_event, engine: TtsEngineId, baseUrl?: string) => {
@@ -752,7 +868,8 @@ function registerIpcHandlers() {
     return analyzeMorphemesBatch(texts);
   });
 
-  const VALID_MORPHEME_ENGINES = new Set<MorphemeEnginePreference>([
+  const VALID_MORPHEME_ENGINE_SETTINGS = new Set<MorphemeEngineSetting>([
+    'auto',
     'sudachi',
     'vibrato',
     'lindera',
@@ -763,7 +880,7 @@ function registerIpcHandlers() {
   const buildAllMorphemeEnginesStatus = () => {
     const sudachi = getSudachiStatus();
     const extras = getExtraMorphemeEngineStatuses();
-    const preferred = getPreferredMorphemeEngine();
+    const preferred = getMorphemeEngineSetting();
     const engines = {
       sudachi: {
         id: 'sudachi' as const,
@@ -791,9 +908,12 @@ function registerIpcHandlers() {
         dictionaryLabel: 'IPADic (Built-in)',
       },
     };
-    const activeEngine: MorphemeEnginePreference = engines[preferred]?.available
-      ? preferred
-      : 'kuromoji';
+    // 'auto' のときは試行順の先頭にある利用可能なエンジン、手動指定のときは
+    // 指定エンジン（未導入なら kuromoji）が「使用中」になる
+    const activeEngine: MorphemeEnginePreference =
+      resolveMorphemeEngineOrder(preferred, (engine) => engines[engine].available).find(
+        (engine) => engines[engine].available,
+      ) ?? 'kuromoji';
     return {
       preferredEngine: preferred,
       activeEngine,
@@ -819,13 +939,13 @@ function registerIpcHandlers() {
     return buildAllMorphemeEnginesStatus();
   });
 
-  ipcMain.handle('morpheme:setEngine', async (_event, engine: MorphemeEnginePreference) => {
-    const next: MorphemeEnginePreference = VALID_MORPHEME_ENGINES.has(engine)
+  ipcMain.handle('morpheme:setEngine', async (_event, engine: MorphemeEngineSetting) => {
+    const next: MorphemeEngineSetting = VALID_MORPHEME_ENGINE_SETTINGS.has(engine)
       ? engine
-      : 'kuromoji';
-    setPreferredMorphemeEngine(next);
+      : 'auto';
+    setMorphemeEngineSetting(next);
     saveUiPrefs({ morphemeEngine: next });
-    if (next === 'sudachi') {
+    if (next === 'sudachi' || next === 'auto') {
       void warmupSudachi();
     }
     return buildAllMorphemeEnginesStatus();
@@ -1194,13 +1314,14 @@ app.whenReady().then(() => {
   initExtraMorphemeEngines(userDataDir, resourcesDir);
   const savedPrefs = loadUiPrefs();
   if (
+    savedPrefs.morphemeEngine === 'auto' ||
     savedPrefs.morphemeEngine === 'sudachi' ||
     savedPrefs.morphemeEngine === 'vibrato' ||
     savedPrefs.morphemeEngine === 'lindera' ||
     savedPrefs.morphemeEngine === 'ginza' ||
     savedPrefs.morphemeEngine === 'kuromoji'
   ) {
-    setPreferredMorphemeEngine(savedPrefs.morphemeEngine);
+    setMorphemeEngineSetting(savedPrefs.morphemeEngine);
   }
   currentZoomPercent = loadSavedZoomPercent();
   setupApplicationMenu();
@@ -1208,8 +1329,8 @@ app.whenReady().then(() => {
   createWindow();
 
   // ウィンドウ表示直後にバックグラウンドで常駐形態素解析プロセス＆辞書をウォームアップ
-  const initialMorpheme = getPreferredMorphemeEngine();
-  if (initialMorpheme === 'sudachi') {
+  const initialMorpheme = getMorphemeEngineSetting();
+  if (initialMorpheme === 'sudachi' || initialMorpheme === 'auto') {
     setTimeout(() => {
       void warmupSudachi();
     }, 800);
