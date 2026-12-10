@@ -26,6 +26,13 @@
   - **Morphological Ruby (`kuromoji`)**: Display **Furigana** or **Hepburn Romaji ruby** above words (with proper particle pronunciation `は → wa`, `へ → e`, `を → o`) for Japanese learners.
 - **My Library & Unsaved Guard**: Save books along with readings, character casts, voice assignments, custom pronunciation dictionaries, and translations (`Ctrl+S`).
 
+### For Japanese Learners
+- **Hover Dictionary**: Hover any word to see its reading, English meaning, and JLPT level (N5–N1), powered by a bundled 36,742-entry learner dictionary — no network needed. Inflected forms (走った, 食べた, 美しかった) are resolved to their dictionary form automatically.
+- **Pitch Accent Display**: Vocabulary cards show the Tokyo pitch-accent pattern as a step-line graph over the reading, so you can see exactly where the pitch drops.
+- **Vocabulary Book & Anki Export**: Right-click any word to save it with its sentence, meaning, pitch accent, and JLPT level auto-filled. Export your collection as an Anki-ready TSV, optionally with example-sentence audio.
+- **Vocabulary Level Gauge**: Each book shows the JLPT level needed to understand ~90% of its vocabulary, with a full N5–N1 distribution bar — pick a classic that matches your level before you start.
+- **Whole-Library Download & Level Index**: Optionally cache the entire Aozora Bunko catalog (~17,700 works) for offline reading, and batch-judge every cached book's vocabulary level to filter the catalog by difficulty.
+
 ### 11 Supported TTS Engines
 Choose from free local engines, free cloud neural voices, or paid APIs:
 
@@ -148,6 +155,9 @@ AozoraVoice would not be possible without the incredible open-source projects, t
   - [**FFmpeg**](https://ffmpeg.org/) & [**ffmpeg-static**](https://github.com/eugeneware/ffmpeg-static) — audio encoding, chaptered M4B/MP3 export, and loudness normalization
   - [**msedge-tts**](https://github.com/Migushthe2nd/MsEdgeTTS) — free built-in multilingual neural TTS
   - [**cheerio**](https://cheerio.js.org/), [**iconv-lite**](https://github.com/ashtuchkin/iconv-lite), and [**adm-zip**](https://github.com/cthackers/adm-zip) — Aozora XHTML, Shift_JIS, and ZIP parsing
+  - **JMdict** (Electronic Dictionary Research and Development Group) — English glosses in the bundled learner dictionary, used under the EDRDG licence
+  - **kanjium** — pitch-accent data in the bundled learner dictionary
+  - **OpenJLPT** — JLPT level assignments, licensed under CC BY-SA 4.0
 - **Supported TTS Engines & Open-Weight AI Ecosystems**:
   - Creators and communities behind **VOICEVOX / VOICEVOX Nemo**, **AivisSpeech / AivisHub**, **SHAREVOX**, **COEIROINK**, **Style-Bert-VITS2**, **Kokoro / Kokoro-FastAPI**, **Ollama**, **LM Studio**, **PLaMo-3**, **Qwen**, and **Gemma**.
 - **Pioneering Inspiration**:
